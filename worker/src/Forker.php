@@ -21,7 +21,12 @@ namespace OpenTinker;
  * into a clean error frame. User code never runs in this process: if a child
  * cannot be started, the run fails with an error instead.
  *
- * @phpstan-type Child array{pid: int, channel: resource, errorLog: string}
+ * Each child leads its own process group, so Stop also ends whatever the run
+ * started (a shell command, a queue worker). A small watchdog process per
+ * child waits on a socket to the worker: if the worker dies without cleaning
+ * up (SIGKILL, a crash), the socket closes and the watchdog kills the group.
+ *
+ * @phpstan-type Child array{pid: int, channel: resource, errorLog: string, group: bool, watchdog: array{pid: int, channel: resource}|null}
  * @phpstan-type Outcome array{finished: bool, alive: bool, cancelled: bool, status: int, messages: string, errors: string}
  */
 final class Forker
@@ -241,6 +246,10 @@ final class Forker
             \fclose($parentEnd);
             $this->detach();
 
+            if (\function_exists('posix_setpgid')) {
+                @\posix_setpgid(0, 0);
+            }
+
             // Record fatals where the parent can read them if this process dies.
             \ini_set('log_errors', '1');
             \ini_set('error_log', $errorLog);
@@ -262,7 +271,80 @@ final class Forker
         \fclose($childEnd);
         \stream_set_blocking($parentEnd, false);
 
-        return $this->children[$pid] = ['pid' => $pid, 'channel' => $parentEnd, 'errorLog' => $errorLog];
+        // Set from both sides, so the group exists whichever process runs first.
+        $group = \function_exists('posix_setpgid') && \function_exists('posix_getpgid')
+            && (@\posix_setpgid($pid, $pid) || @\posix_getpgid($pid) === $pid);
+
+        $this->children[$pid] = ['pid' => $pid, 'channel' => $parentEnd, 'errorLog' => $errorLog, 'group' => $group, 'watchdog' => null];
+        $this->children[$pid]['watchdog'] = $this->watchdog($this->children[$pid]);
+
+        return $this->children[$pid];
+    }
+
+    /**
+     * Starts the process that ends $child if the worker dies. It blocks on a
+     * socket only the worker holds the other end of: a byte means the worker
+     * let the child go, end of file means the worker is gone.
+     *
+     * @param Child $child
+     * @return array{pid: int, channel: resource}|null null when it could not start; the child then runs unwatched
+     */
+    private function watchdog(array $child): ?array
+    {
+        $pair = @\stream_socket_pair(\STREAM_PF_UNIX, \STREAM_SOCK_STREAM, \STREAM_IPPROTO_IP);
+
+        if ($pair === false) {
+            return null;
+        }
+
+        [$mine, $theirs] = $pair;
+        $pid = @\pcntl_fork();
+
+        if ($pid === -1) {
+            \fclose($mine);
+            \fclose($theirs);
+
+            return null;
+        }
+
+        if ($pid === 0) {
+            \fclose($mine);
+            $this->detach();
+
+            // In the child's group, so Stop takes this process along.
+            if ($child['group']) {
+                @\posix_setpgid(0, $child['pid']);
+            }
+
+            \stream_set_blocking($theirs, true);
+            $read = @\fread($theirs, 1);
+
+            if ($read === '' || $read === false) {
+                $this->signal($child);
+            }
+
+            \posix_kill(\getmypid(), \SIGKILL);
+
+            exit(0);
+        }
+
+        \fclose($theirs);
+
+        return ['pid' => $pid, 'channel' => $mine];
+    }
+
+    /**
+     * Kills a child, and with it everything in its process group.
+     *
+     * @param Child $child
+     */
+    private function signal(array $child): void
+    {
+        if ($child['group']) {
+            @\posix_kill(-$child['pid'], \SIGKILL);
+        }
+
+        @\posix_kill($child['pid'], \SIGKILL);
     }
 
     /** In a new child, lets go of what belongs to the parent. */
@@ -278,13 +360,19 @@ final class Forker
         // Holding the kept session's channel would keep that session alive if
         // this child outlived the worker.
         foreach ($this->children as $sibling) {
-            if (\is_resource($sibling['channel'])) {
-                \fclose($sibling['channel']);
+            foreach ([$sibling['channel'], $sibling['watchdog']['channel'] ?? null] as $channel) {
+                if (\is_resource($channel)) {
+                    \fclose($channel);
+                }
             }
         }
 
         $this->children = [];
         $this->session = null;
+
+        // Requests are the worker's to read. (Standard input itself is empty
+        // here: see Protocol::moveInput().)
+        $this->protocol->closeInput();
     }
 
     /** @return \Closure(string): void */
@@ -373,7 +461,7 @@ final class Forker
 
                 if ($target === '' || $target === $id) {
                     $cancelled = true;
-                    \posix_kill($child['pid'], \SIGKILL);
+                    $this->signal($child);
                 }
 
                 continue;
@@ -471,7 +559,7 @@ final class Forker
     /** @param Child $child */
     private function kill(array $child): void
     {
-        @\posix_kill($child['pid'], \SIGKILL);
+        $this->signal($child);
         @\pcntl_waitpid($child['pid'], $status);
         $this->release($child);
     }
@@ -483,6 +571,16 @@ final class Forker
 
         if (\is_resource($child['channel'])) {
             \fclose($child['channel']);
+        }
+
+        // Tell the watchdog this was on purpose, then reap it.
+        if ($child['watchdog'] !== null) {
+            if (\is_resource($child['watchdog']['channel'])) {
+                @\fwrite($child['watchdog']['channel'], '.');
+                @\fclose($child['watchdog']['channel']);
+            }
+
+            @\pcntl_waitpid($child['watchdog']['pid'], $status);
         }
 
         @\unlink($child['errorLog']);

@@ -11,7 +11,7 @@ import {
     type WorkerFrame,
 } from '../shared/protocol';
 import type { RunRecord } from '../state/runStore';
-import { isProduction, targetDetail, type Target } from '../targets/target';
+import { isGuarded, targetDetail, type Target } from '../targets/target';
 import { compareRuns, type StatementChange } from './compare';
 import { Emitter } from './emitter';
 import { productionPrompt, type ConfirmPolicy } from './guard';
@@ -32,6 +32,8 @@ export interface RunRequest {
     contextSource?: string;
     /** Run on this target instead of the file's or active target. */
     target?: Target;
+    /** Effects the code text cannot show (calling a method), for the production guard. */
+    effects?: string[];
 }
 
 export interface RunSettings {
@@ -105,7 +107,14 @@ export class RunController {
     private startingSession?: TinkerSession;
     private runTimer?: NodeJS.Timeout;
     private stopTimer?: NodeJS.Timeout;
+    private disposed = false;
+    private cancelRequested = false;
+    private runCount = 0;
     private readonly sessions = new Map<string, TinkerSession>();
+    /** Sessions being created, so two first users of a target share one worker. */
+    private readonly creating = new Map<string, Promise<TinkerSession>>();
+    /** Targets changed while their session was running; dropped when the run ends. */
+    private readonly stale = new Set<string>();
     private readonly readyInfo = new Map<string, ReadyFrame>();
 
     readonly onDidChangeState = new Emitter<RunState>();
@@ -130,6 +139,11 @@ export class RunController {
         return this.active;
     }
 
+    /** Counts runs, so a late "Stop" can tell whether its run is still the current one. */
+    get sequence(): number {
+        return this.runCount;
+    }
+
     /** What the worker reported when it last started for this target. */
     info(target: Target | undefined): ReadyFrame | undefined {
         return target ? this.readyInfo.get(target.id) : undefined;
@@ -149,22 +163,39 @@ export class RunController {
         if (!target) throw new NoTargetError();
 
         const settings = this.host.settings();
+        this.cancelRequested = false;
+        this.runCount++;
         this.setState('starting');
 
+        // Stop can arrive at any await below; nothing may run after it.
+        const cancelled = (): boolean => {
+            if (!this.cancelRequested) return false;
+            this.setState('idle');
+            return true;
+        };
+
         let session: TinkerSession;
+        let imports: string[];
         try {
             await this.host.validateTarget(target);
+            if (cancelled()) return undefined;
             session = await this.session(target);
             this.startingSession = session;
+            if (cancelled()) return undefined;
             await session.ensureStarted();
+            if (cancelled()) return undefined;
 
             // Never let a run send real mail because the fakes silently weren't there.
             if (settings.fake && !session.capabilities.fakes)
                 throw new FakesUnavailableError(target);
 
             const environment = this.environment(target);
-            if (isProduction(environment) || isProduction(target.environment)) {
-                const prompt = productionPrompt(request.code, settings.confirmPolicy);
+            if (isGuarded(target, environment)) {
+                const prompt = productionPrompt(
+                    request.code,
+                    settings.confirmPolicy,
+                    request.effects,
+                );
                 if (
                     prompt &&
                     !(await this.host.confirmProduction(target, environment, prompt.writes))
@@ -172,26 +203,35 @@ export class RunController {
                     this.setState('idle');
                     return undefined;
                 }
+                if (cancelled()) return undefined;
             }
 
-            // Without pcntl the worker cannot fork, so a fresh run needs a fresh process.
-            if (settings.sessionMode === 'fresh' && !session.capabilities.fork) {
+            // Without pcntl the worker cannot fork, so a fresh run needs a fresh
+            // process; one that has not run anything yet already is.
+            if (
+                settings.sessionMode === 'fresh' &&
+                !session.capabilities.fork &&
+                session.hasExecuted
+            ) {
                 await session.restart();
+                if (cancelled()) return undefined;
             }
+
+            imports = request.contextSource
+                ? ((
+                      await session
+                          .imports(request.contextSource, request.sourceLine)
+                          .catch(() => undefined)
+                  )?.statements ?? [])
+                : (request.imports ?? []);
+            if (cancelled()) return undefined;
         } catch (error) {
             this.setState('idle');
+            if (this.cancelRequested) return undefined;
             throw error;
         } finally {
             this.startingSession = undefined;
         }
-
-        const imports = request.contextSource
-            ? ((
-                  await session
-                      .imports(request.contextSource, request.sourceLine)
-                      .catch(() => undefined)
-              )?.statements ?? [])
-            : (request.imports ?? []);
 
         const record: RunRecord = {
             id: randomUUID(),
@@ -272,6 +312,7 @@ export class RunController {
     /** Stops the current run. Fresh runs are cancelled; the worker stays warm. */
     stop(): void {
         if (this.stateValue === 'starting') {
+            this.cancelRequested = true;
             this.startingSession?.stop('Cancelled while starting');
             return;
         }
@@ -314,11 +355,25 @@ export class RunController {
         return session;
     }
 
+    /** A session that is already up, for background polls that must not start one. */
+    readySession(targetId: string): TinkerSession | undefined {
+        const session = this.sessions.get(targetId);
+        return session?.isReady ? session : undefined;
+    }
+
     /** Drops a target's worker after its settings change. */
     invalidate(targetId: string): void {
         const session = this.sessions.get(targetId);
         if (!session) return;
-        if (this.activeSession === session && this.stateValue !== 'idle') return;
+        const busy =
+            this.stateValue !== 'idle' &&
+            (this.activeSession === session || this.startingSession === session);
+        if (busy) {
+            // Let the run finish on the worker it started on, then drop it.
+            this.stale.add(targetId);
+            return;
+        }
+        this.stale.delete(targetId);
         session.dispose();
         this.sessions.delete(targetId);
         this.readyInfo.delete(targetId);
@@ -333,12 +388,24 @@ export class RunController {
         clearTimeout(this.stopTimer);
         for (const session of this.sessions.values()) session.dispose();
         this.sessions.clear();
+        // A session still being created is disposed as soon as it exists.
+        this.disposed = true;
     }
 
     private async session(target: Target): Promise<TinkerSession> {
         const existing = this.sessions.get(target.id);
         if (existing) return existing;
+        const pending = this.creating.get(target.id);
+        if (pending) return pending;
 
+        const created = this.createSession(target).finally(() => {
+            this.creating.delete(target.id);
+        });
+        this.creating.set(target.id, created);
+        return created;
+    }
+
+    private async createSession(target: Target): Promise<TinkerSession> {
         const transport = await this.host.createTransport(target);
         this.host.log(`transport: ${transport.label}`);
         const session = new TinkerSession(transport, {
@@ -353,6 +420,10 @@ export class RunController {
                 });
             },
         });
+        if (this.disposed) {
+            session.dispose();
+            throw new Error('OpenTinker was closed');
+        }
         this.sessions.set(target.id, session);
         return session;
     }
@@ -455,6 +526,7 @@ export class RunController {
     private setState(state: RunState): void {
         if (this.stateValue === state) return;
         this.stateValue = state;
+        if (state === 'idle') for (const id of [...this.stale]) this.invalidate(id);
         this.onDidChangeState.fire(state);
     }
 }

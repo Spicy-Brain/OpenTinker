@@ -80,7 +80,7 @@ class RecentItem extends vscode.TreeItem {
             .filter(Boolean)
             .join(' · ');
         this.tooltip = new vscode.MarkdownString()
-            .appendMarkdown(`${record.target}\n`)
+            .appendText(`${record.target}\n`)
             .appendCodeblock(record.code.slice(0, 400), 'php');
         this.contextValue = 'run';
         this.iconPath = new vscode.ThemeIcon(
@@ -97,7 +97,7 @@ class SnippetItem extends vscode.TreeItem {
             ? `${snippet.parameters.length} ${snippet.parameters.length === 1 ? 'input' : 'inputs'}`
             : snippet.description;
         this.tooltip = new vscode.MarkdownString()
-            .appendMarkdown(snippet.description ? `${snippet.description}\n` : '')
+            .appendText(snippet.description ? `${snippet.description}\n` : '')
             .appendCodeblock(snippet.code.slice(0, 400), 'php');
         this.iconPath = new vscode.ThemeIcon('symbol-snippet');
         this.contextValue = 'snippet';

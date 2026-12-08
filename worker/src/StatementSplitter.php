@@ -76,6 +76,14 @@ final class StatementSplitter
                 return self::wholeFile($code);
             }
 
+            // A `return` outside a function ends the file, also from inside an
+            // if or a loop. Statements run one eval at a time, where it would
+            // only end its own statement, so run everything from here on as one.
+            if (self::returns($node)) {
+                $statements[] = ['code' => \rtrim(\substr($code, $start)), 'line' => $node->getStartLine(), 'import' => false];
+                break;
+            }
+
             $statements[] = [
                 'code' => \substr($code, $start, $end - $start + 1),
                 'line' => $node->getStartLine(),
@@ -84,6 +92,38 @@ final class StatementSplitter
         }
 
         return ['safe' => true, 'statements' => $statements];
+    }
+
+    /** Whether a `return` in $node would end the file: one outside any function, closure or class. */
+    private static function returns(mixed $node): bool
+    {
+        if (\is_array($node)) {
+            foreach ($node as $child) {
+                if (self::returns($child)) {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        if (! $node instanceof \PhpParser\Node
+            || $node instanceof \PhpParser\Node\FunctionLike
+            || $node instanceof \PhpParser\Node\Stmt\ClassLike) {
+            return false;
+        }
+
+        if ($node instanceof \PhpParser\Node\Stmt\Return_) {
+            return true;
+        }
+
+        foreach ($node->getSubNodeNames() as $name) {
+            if (self::returns($node->{$name})) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @return Split */

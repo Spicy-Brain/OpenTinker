@@ -31,6 +31,29 @@ final class SqlCollector
 
     private bool $registered = false;
 
+    /** Above zero while the worker itself looks at a value; see quietly(). */
+    private static int $paused = 0;
+
+    /**
+     * Runs $callback without counting its queries. Displaying a value can run
+     * app code (a Mailable's view, a notification's toMail()), and whatever
+     * that queries is not something the statement did.
+     *
+     * @template T
+     * @param callable(): T $callback
+     * @return T
+     */
+    public static function quietly(callable $callback): mixed
+    {
+        self::$paused++;
+
+        try {
+            return $callback();
+        } finally {
+            self::$paused--;
+        }
+    }
+
     public function register(): void
     {
         if ($this->registered
@@ -42,6 +65,10 @@ final class SqlCollector
 
         try {
             \Illuminate\Support\Facades\DB::listen(function ($query): void {
+                if (self::$paused > 0) {
+                    return;
+                }
+
                 $sql = \substr((string) $query->sql, 0, self::MAX_SQL);
                 $this->total++;
                 $this->time += isset($query->time) ? (float) $query->time : 0.0;

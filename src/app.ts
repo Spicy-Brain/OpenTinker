@@ -38,6 +38,7 @@ import {
 } from './targets/detect';
 import { explain } from './targets/explain';
 import {
+    isGuarded,
     isProduction,
     targetDetail,
     targetSummary,
@@ -93,6 +94,7 @@ export class OpenTinkerApp implements vscode.Disposable {
     private workerSource?: string;
     private booting = new Set<string>();
     private logTimer?: NodeJS.Timeout;
+    private disposed = false;
     private detecting?: Promise<Target | undefined>;
     private readonly disposables: vscode.Disposable[] = [];
 
@@ -181,6 +183,14 @@ export class OpenTinkerApp implements vscode.Disposable {
                 if (this.snippets?.isSnippet(document.uri.fsPath)) this.sidebar.refresh();
             }),
             vscode.workspace.onDidGrantWorkspaceTrust(() => this.refreshUi()),
+            // A deleted or renamed scratch file must not leave its target behind
+            // for the next file that gets the same name.
+            vscode.workspace.onDidDeleteFiles((event) =>
+                this.targets.forgetFiles(event.files.map((uri) => uri.toString())),
+            ),
+            vscode.workspace.onDidRenameFiles((event) =>
+                this.targets.forgetFiles(event.files.map((file) => file.oldUri.toString())),
+            ),
         );
         this.onEditorChange();
         this.refreshUi();
@@ -191,7 +201,9 @@ export class OpenTinkerApp implements vscode.Disposable {
     }
 
     dispose(): void {
-        if (this.logTimer) clearInterval(this.logTimer);
+        if (this.disposed) return;
+        this.disposed = true;
+        if (this.logTimer) clearTimeout(this.logTimer);
         this.controller.dispose();
         for (const disposable of this.disposables) disposable.dispose();
     }
@@ -212,16 +224,21 @@ export class OpenTinkerApp implements vscode.Disposable {
             return undefined;
         }
         if (this.controller.state !== 'idle') {
+            const running = this.controller.sequence;
             const choice = await vscode.window.showInformationMessage(
                 'OpenTinker is already running code.',
                 'Stop it',
             );
-            if (choice) this.controller.stop();
+            // The notification can be clicked long after; only stop the run it was about.
+            if (choice && this.controller.sequence === running) this.controller.stop();
             return undefined;
         }
 
         if (!request.target && !this.targets.forFile(request.key || undefined)) {
-            const target = await this.ensureTarget();
+            // Several saved targets and no default: ask, never guess.
+            const target = this.targets.all().length
+                ? await this.pickTarget({ title: 'Where should OpenTinker run code?' })
+                : await this.ensureTarget();
             if (!target) return undefined;
         }
 
@@ -254,6 +271,7 @@ export class OpenTinkerApp implements vscode.Disposable {
         }
         const isScratch = this.scratch?.isScratch(document.uri) ?? false;
         const fileName = path.basename(document.fileName);
+        if (!(await this.confirmFolder(document.uri))) return;
 
         if (mode === 'file' || (mode === 'auto' && isScratch && editor.selection.isEmpty)) {
             const code = document.getText();
@@ -340,7 +358,31 @@ export class OpenTinkerApp implements vscode.Disposable {
             void vscode.window.showInformationMessage('The clipboard is empty.');
             return;
         }
-        await this.run({ code, mode: 'statements', label: 'Clipboard', key: '', sourceLine: 1 });
+        await this.run({
+            code,
+            mode: 'statements',
+            label: 'Clipboard',
+            key: '',
+            sourceLine: 1,
+            // The target the status bar shows, which may be the scratch file's own.
+            target: this.currentTarget(),
+        });
+    }
+
+    /**
+     * OpenTinker runs in one folder's app. Code from another folder of a
+     * multi-root workspace would run there too, so say so first.
+     */
+    private async confirmFolder(uri: vscode.Uri): Promise<boolean> {
+        if (!this.folder || uri.scheme !== 'file') return true;
+        const relative = path.relative(this.folder.uri.fsPath, uri.fsPath);
+        if (!relative.startsWith('..') && !path.isAbsolute(relative)) return true;
+        const choice = await vscode.window.showWarningMessage(
+            `${path.basename(uri.fsPath)} is outside ${this.folder.name}, the project OpenTinker runs code in.`,
+            { modal: true, detail: `It will run in ${this.folder.name}'s app, not its own.` },
+            'Run anyway',
+        );
+        return choice === 'Run anyway';
     }
 
     async runCallable(target: CallableTarget): Promise<void> {
@@ -352,19 +394,30 @@ export class OpenTinkerApp implements vscode.Disposable {
             );
             if (choice !== 'Save and run' || !(await document.save())) return;
         }
+        if (!(await this.confirmFolder(document.uri))) return;
         await this.run({
             code: callableCode(target),
             mode: 'file',
             label: target.label,
             key: target.key,
             sourceLine: target.line,
+            // The guard sees only the generated wrapper, not what the method does.
+            effects: [`call ${target.label.replace(/^Run\s+/i, '')} in your application`],
         });
     }
 
     async rerunDisplayed(): Promise<void> {
         const record = this.displayed?.record;
         if (!record?.code) return;
-        const saved = this.targets.get(record.targetId);
+        let saved = this.targets.get(record.targetId);
+        if (!saved && this.targets.all().length) {
+            // The target it ran on is gone (or was never recorded): ask rather
+            // than fall back to whatever is active, which could be production.
+            saved = await this.pickTarget({
+                title: `"${record.target}" is no longer saved. Where should this run?`,
+            });
+            if (!saved) return;
+        }
         await this.run({
             code: record.code,
             mode: record.mode,
@@ -401,6 +454,8 @@ export class OpenTinkerApp implements vscode.Disposable {
         // Asked in the background: the scratch file opens straight away.
         void this.scratch.ensureGitignore();
         const uri = await this.scratch.create(content, prefix);
+        // A new file never inherits the target of a deleted file with its name.
+        await this.targets.forgetFiles([uri.toString()]);
         const editor = await this.scratch.open(uri, vscode.ViewColumn.One);
         const end = editor.document.lineAt(editor.document.lineCount - 1).range.end;
         editor.selection = new vscode.Selection(end, end);
@@ -497,6 +552,7 @@ export class OpenTinkerApp implements vscode.Disposable {
                 label: fresh.name,
                 key: '',
                 sourceLine: 1,
+                target: this.currentTarget(),
             });
         } catch (error) {
             this.showError(error);
@@ -593,6 +649,19 @@ export class OpenTinkerApp implements vscode.Disposable {
         return undefined;
     }
 
+    /** Gives a scratch file its own target; other files run on the workspace default. */
+    async selectTargetForFile(uri?: vscode.Uri): Promise<void> {
+        const active = vscode.window.activeTextEditor?.document.uri;
+        const file = uri ?? (active && this.scratch?.isScratch(active) ? active : this.lastScratch);
+        if (!file || !this.scratch?.isScratch(file)) {
+            void vscode.window.showInformationMessage(
+                'Open a scratch file to give it its own target.',
+            );
+            return;
+        }
+        await this.selectTarget(file);
+    }
+
     async selectTarget(forFile?: vscode.Uri): Promise<void> {
         if (!this.requireFolder()) return;
         await this.pickTarget({
@@ -625,17 +694,16 @@ export class OpenTinkerApp implements vscode.Disposable {
             ? this.targets.fileOverride(options.forFile.toString())
             : this.targets.active();
         let detected = options.detected;
+        let settled = false;
 
         const render = (): void => {
             const saved = this.targets.all();
             const items: Item[] = saved.map((target) => ({
                 label: `${target.id === current?.id ? '$(check) ' : ''}${target.name}`,
                 description: `${targetSummary(target)}${target.kind === 'local' ? '' : ' · ' + target.workingDir}`,
-                detail:
-                    isProduction(this.controller.environment(target)) ||
-                    isProduction(target.environment)
-                        ? '$(warning) production'
-                        : undefined,
+                detail: isGuarded(target, this.controller.environment(target))
+                    ? '$(warning) production'
+                    : undefined,
                 target,
                 buttons: [edit],
             }));
@@ -676,15 +744,18 @@ export class OpenTinkerApp implements vscode.Disposable {
         render();
         if (!detected) {
             picker.busy = true;
-            void detectTargets(this.workspacePath).then((found) => {
-                detected = found;
-                picker.busy = false;
-                render();
-            });
+            void detectTargets(this.workspacePath)
+                .then((found) => {
+                    detected = found;
+                    picker.busy = false;
+                    if (!settled) render();
+                })
+                .catch(() => {
+                    picker.busy = false;
+                });
         }
 
         return new Promise((resolve) => {
-            let settled = false;
             const done = (target: Target | undefined): void => {
                 if (settled) return;
                 settled = true;
@@ -697,7 +768,7 @@ export class OpenTinkerApp implements vscode.Disposable {
                     void this.editTarget(item.target);
                 }
             });
-            picker.onDidAccept(async () => {
+            const accept = async (): Promise<void> => {
                 const [item] = picker.selectedItems;
                 if (!item) return;
                 if (item.action === 'new') {
@@ -724,6 +795,12 @@ export class OpenTinkerApp implements vscode.Disposable {
                     await this.targets.setForFile(options.forFile.toString(), target.id);
                 else await this.targets.setActive(target.id);
                 done(target);
+            };
+            picker.onDidAccept(() => {
+                void accept().catch((error: unknown) => {
+                    done(undefined);
+                    this.showError(error);
+                });
             });
             picker.onDidHide(() => {
                 done(undefined);
@@ -734,6 +811,7 @@ export class OpenTinkerApp implements vscode.Disposable {
     }
 
     async editTarget(existing?: Target): Promise<void> {
+        if (!this.requireFolder()) return;
         const [services, containers, endpoints] = await Promise.all([
             listComposeServiceNames(this.workspacePath),
             listRunningContainers(),
@@ -906,30 +984,54 @@ export class OpenTinkerApp implements vscode.Disposable {
     // ---- Log tail ------------------------------------------------------------
 
     async showLogs(): Promise<void> {
-        const target = await this.targetOrAsk();
-        if (!target) return;
-        const poll = async (): Promise<void> => {
-            if (this.controller.state !== 'idle') return;
+        const chosen = await this.targetOrAsk();
+        if (!chosen) return;
+        const targetId = chosen.id;
+        let failures = 0;
+        const read = async (start: boolean): Promise<boolean> => {
+            // Look the target up each time: it may have been edited or removed.
+            const target = this.targets.get(targetId);
+            if (!target) {
+                this.logOutput.replace('That target was removed. Stopped following the log.');
+                return false;
+            }
+            if (this.controller.state !== 'idle') return true;
+            // Only the first read may start a worker. Later ones wait for one
+            // that is up, so a stopped or unreachable target is not retried.
+            const session = start
+                ? await this.controller.sessionFor(target)
+                : this.controller.readySession(targetId);
+            if (!session) return true;
+            const frame = await session.readLog();
+            this.logOutput.replace(
+                `${target.name} · ${frame.path || 'No log file found'}\n\n${frame.lines || 'The log is empty.'}`,
+            );
+            return true;
+        };
+        const poll = async (start: boolean): Promise<void> => {
+            let again = true;
             try {
-                const session = await this.controller.sessionFor(target);
-                const frame = await session.readLog();
-                this.logOutput.replace(
-                    `${target.name} · ${frame.path || 'No log file found'}\n\n${frame.lines || 'The log is empty.'}`,
-                );
+                again = await read(start);
+                failures = 0;
             } catch (error) {
+                failures++;
+                again = failures < 3;
                 this.logOutput.replace(
-                    `Could not read the log: ${error instanceof Error ? error.message : String(error)}`,
+                    `Could not read the log: ${error instanceof Error ? error.message : String(error)}${again ? '' : '\n\nStopped following the log. Run "OpenTinker: Follow Laravel Log" to try again.'}`,
                 );
             }
+            // One read at a time: the next is scheduled only when this one is done.
+            if (again && !this.disposed && this.logTimer === timer)
+                this.logTimer = timer = setTimeout(() => void poll(false), 3000);
         };
-        await poll();
+        if (this.logTimer) clearTimeout(this.logTimer);
+        let timer: NodeJS.Timeout | undefined = (this.logTimer = setTimeout(() => undefined, 0));
         this.logOutput.show(true);
-        if (this.logTimer) clearInterval(this.logTimer);
-        this.logTimer = setInterval(() => void poll(), 3000);
+        await poll(true);
     }
 
     stopLogs(): void {
-        if (this.logTimer) clearInterval(this.logTimer);
+        if (this.logTimer) clearTimeout(this.logTimer);
         this.logTimer = undefined;
         this.logOutput.appendLine('\nStopped following the log.');
     }
@@ -1145,8 +1247,18 @@ export class OpenTinkerApp implements vscode.Disposable {
         };
     }
 
+    /** The target the panel's Run button will use (see runFromPanel). */
+    private panelTarget(): Target | undefined {
+        const record = this.displayed?.record;
+        if (record?.code && !this.isScratchKey(record.key))
+            return this.targets.get(record.targetId) ?? this.currentTarget();
+        const uri = this.lastScratch ?? (record?.key ? vscode.Uri.parse(record.key) : undefined);
+        return uri ? this.targets.forFile(uri.toString()) : this.currentTarget();
+    }
+
     private panelContext(): PanelContext {
-        const target = this.targets.get(this.displayed?.record.targetId) ?? this.currentTarget();
+        // The header must describe where Run goes next, not where the shown run went.
+        const target = this.panelTarget();
         const run = settings.run();
         return {
             targetName: target?.name ?? 'No target',
@@ -1351,9 +1463,14 @@ export class OpenTinkerApp implements vscode.Disposable {
             {
                 workspaceFolder: this.workspacePath,
                 workingDir: target.kind === 'local' ? this.workspacePath : target.workingDir,
+                // opentinker.php.binary is a path on this machine; containers get plain php.
                 phpBinary:
                     target.phpBinary ||
-                    (target.kind === 'ssh' ? settings.sshPhpBinary() : settings.phpBinary()),
+                    (target.kind === 'ssh'
+                        ? settings.sshPhpBinary()
+                        : target.kind === 'local'
+                          ? settings.phpBinary()
+                          : 'php'),
                 storageDir: storage.fsPath,
                 workerSource: this.workerSource,
                 bootstrap: target.bootstrap || settings.bootstrap(),
@@ -1386,19 +1503,22 @@ export class OpenTinkerApp implements vscode.Disposable {
                   : fake
                     ? 'Mail, notifications, jobs and Laravel HTTP client calls will be faked. Database changes, files, cache and other HTTP clients are real.'
                     : '';
+        const production = isProduction(environment) || isProduction(target.environment);
         const detail = [
-            `${target.name} (${targetSummary(target)}) reports APP_ENV=${environment}.`,
+            production
+                ? `${target.name} (${targetSummary(target)}) reports APP_ENV=${environment}.`
+                : `${target.name} (${targetSummary(target)}) is a remote server and its environment is "${environment}", so OpenTinker treats it as production. Set the target's environment to change that.`,
             writes.length ? `This code looks like it will ${joinList(writes)}.` : '',
             safety,
         ]
             .filter(Boolean)
             .join('\n\n');
         const choice = await vscode.window.showWarningMessage(
-            'Run this on PRODUCTION?',
+            production ? 'Run this on PRODUCTION?' : `Run this on ${target.name}?`,
             { modal: true, detail },
-            'Run on production',
+            production ? 'Run on production' : 'Run',
         );
-        return choice === 'Run on production';
+        return choice !== undefined;
     }
 
     private async pickSnippet(title: string): Promise<Snippet | undefined> {

@@ -17,7 +17,12 @@ use Throwable;
 
 \ini_set('display_errors', 'stderr');
 
-$protocol = new Protocol;
+// Only forked runs read standard input next to the worker.
+if (Forker::supported()) {
+    Protocol::moveInput($argv ?? []);
+}
+
+$protocol = new Protocol(Protocol::inputDescriptor($argv ?? []));
 
 $options = ['base-path' => null, 'bootstrap' => 'auto'];
 
@@ -86,7 +91,8 @@ try {
 
         $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
     } elseif ($framework === 'custom') {
-        $custom = \str_starts_with($bootstrap, '/') ? $bootstrap : $basePath . '/' . $bootstrap;
+        // Absolute: /path, C:\path or C:/path, and \\server\share.
+        $custom = \preg_match('#^(?:[/\\\\]|[A-Za-z]:[/\\\\])#', $bootstrap) === 1 ? $bootstrap : $basePath . '/' . $bootstrap;
 
         if (! \is_file($custom)) {
             $fail("Custom bootstrap file not found: {$custom}");
@@ -174,10 +180,23 @@ if ($runtimeDir === null) {
     $fail('Could not create a private temporary directory in ' . \sys_get_temp_dir() . '.');
 }
 
+// A killed worker cannot remove its directory. Hold this one while the worker
+// lives, and clear out what earlier workers left behind more than a day ago.
+$runtimeHold = TempDir::hold($runtimeDir);
+TempDir::sweep(\dirname($runtimeDir), $runtimeDir);
+
+if (Forker::supported()) {
+    $protocol->lockWith($runtimeDir . '/frames.lock');
+}
+
 $workerPid = \getmypid();
-\register_shutdown_function(static function () use ($runtimeDir, $workerPid): void {
+\register_shutdown_function(static function () use ($runtimeDir, $workerPid, &$runtimeHold): void {
     // Forked children inherit this handler; only the worker itself cleans up.
     if (\getmypid() === $workerPid) {
+        if (\is_resource($runtimeHold)) {
+            \fclose($runtimeHold);
+        }
+
         TempDir::remove($runtimeDir);
     }
 });
@@ -416,8 +435,11 @@ $serviceRequest = static function (array $request, bool $busy) use (&$forker, $p
 };
 
 /** Runs in each forked child before any user code. */
-$prepareChild = static function () use ($app): void {
+$prepareChild = static function () use ($app, $protocol, $runtimeDir): void {
     \ini_set('display_errors', '0');
+
+    // A lock is shared across a fork; open this process's own.
+    $protocol->lockWith($runtimeDir . '/frames.lock');
 
     // Children inherit the parent's random state; without a new seed every
     // fresh run would repeat the same mt_rand()/rand()/shuffle() sequence.

@@ -51,7 +51,7 @@ export function activate(context: vscode.ExtensionContext): OpenTinkerApp | unde
 
     command('opentinker.selectTarget', () => current.selectTarget());
     command('opentinker.selectTargetForFile', (uri?: vscode.Uri) =>
-        current.selectTarget(uri ?? vscode.window.activeTextEditor?.document.uri),
+        current.selectTargetForFile(uri),
     );
     command('opentinker.newTarget', () => current.editTarget());
     command('opentinker.editTarget', (target?: Target) => {

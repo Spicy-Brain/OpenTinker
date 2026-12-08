@@ -5,7 +5,7 @@ Setup** and the **OpenTinker** output channel are the most useful thing you can 
 
 ## Setup
 
-You need Node.js 22 or later and PHP 8.2 or later with Composer.
+You need Node.js 22 or later and PHP 8.1 or later with Composer.
 
 ```bash
 npm install
@@ -34,7 +34,7 @@ cd /tmp/ot-app && php artisan migrate --force && cd -
 node test/e2e/run.mjs /tmp/ot-app --reset
 ```
 
-CI runs all of these on every push, across PHP 8.2–8.5, Laravel 10–13 and PsySH
+CI runs all of these on pull requests and pushes to `main`, across PHP 8.1–8.5, Laravel 10–13 and PsySH
 before and after 0.12.22.
 
 ## Code layout

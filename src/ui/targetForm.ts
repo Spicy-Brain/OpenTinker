@@ -27,7 +27,7 @@ export function openTargetForm(options: TargetFormOptions): void {
         options.existing ? `Edit target · ${options.existing.name}` : 'New OpenTinker target',
         vscode.ViewColumn.Active,
         // Kept alive while hidden so switching tabs to copy a host or path keeps the input.
-        { enableScripts: true, retainContextWhenHidden: true },
+        { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] },
     );
     current = panel;
     panel.onDidDispose(() => {

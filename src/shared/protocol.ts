@@ -49,6 +49,8 @@ export interface ReadyFrame {
     basePath: string;
     pid: number;
     capabilities?: Capabilities;
+    /** Random per worker process and repeated on its frames; older workers send none. */
+    nonce?: string;
 }
 
 export interface OutputFrame {
