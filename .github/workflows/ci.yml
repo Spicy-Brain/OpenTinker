@@ -5,6 +5,9 @@ on:
         branches: [main]
     pull_request:
 
+permissions:
+    contents: read
+
 jobs:
     extension:
         name: Extension (typecheck, lint, unit tests)
@@ -21,6 +24,12 @@ jobs:
             - run: npm run format:check
             - run: npm run build
             - run: npm test
+            # Packaging is checked here too, so a file missing from the VSIX fails
+            # a pull request instead of the release.
+            - name: Package and check the VSIX
+              run: |
+                  npx vsce package --no-dependencies --out opentinker-ci.vsix
+                  node scripts/check-vsix.mjs opentinker-ci.vsix
 
     worker:
         name: Worker (syntax and pure transforms)

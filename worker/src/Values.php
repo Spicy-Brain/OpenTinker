@@ -14,6 +14,10 @@ use Throwable;
  * Generators, lazy collections, cursors and other iterators are never counted
  * or iterated here: that would run their source (a database cursor, an
  * endless generator) and use them up before the scratch code gets to.
+ *
+ * Eloquent models are read from their raw attributes and loaded relations.
+ * toArray() would run the app's accessors and $appends, which can lazy-load
+ * relations: queries the scratch code never asked for.
  */
 final class Values
 {
@@ -83,13 +87,19 @@ final class Values
 
         $rows = [];
         $columns = [];
+        $bytes = 0;
+        $truncated = \count($value) > self::MAX_ROWS;
 
         foreach (\array_slice($value, 0, self::MAX_ROWS) as $item) {
             if (self::isLazy($item)) {
                 return null;
             }
 
-            if ($item instanceof \Illuminate\Contracts\Support\Arrayable) {
+            if (self::isModel($item)) {
+                $item = self::attributes($item);
+            } elseif ($item instanceof \Illuminate\Support\Collection) {
+                $item = $item->all();
+            } elseif ($item instanceof \Illuminate\Contracts\Support\Arrayable) {
                 $item = $item->toArray();
             } elseif (\is_object($item) && ! $item instanceof \JsonSerializable) {
                 $item = \get_object_vars($item);
@@ -101,12 +111,19 @@ final class Values
 
             $rows[] = $item;
 
-            foreach (\array_keys($item) as $column) {
+            foreach ($item as $column => $cell) {
                 $column = (string) $column;
+                $bytes += \is_string($cell) ? \min(\strlen($cell), self::MAX_CELL) : 8;
 
                 if (! \in_array($column, $columns, true) && \count($columns) < self::MAX_COLUMNS) {
                     $columns[] = $column;
                 }
+            }
+
+            // Stop converting rows once there is more than the table may show.
+            if ($bytes > self::MAX_TABLE_BYTES) {
+                $truncated = true;
+                break;
             }
         }
 
@@ -116,7 +133,6 @@ final class Values
 
         $displayRows = [];
         $bytes = 0;
-        $truncated = \count($value) > self::MAX_ROWS;
 
         foreach ($rows as $item) {
             $display = [];
@@ -179,17 +195,19 @@ final class Values
         }
 
         $casts = $value->getCasts();
-        $hidden = $value->getHidden();
         $dirty = \array_keys($value->getDirty());
         $attributes = [];
 
         foreach ($value->getAttributes() as $name => $raw) {
+            $hidden = self::isHidden($value, (string) $name);
+
+            // A hidden attribute (a password hash, a token) keeps its row but not its value.
             $attributes[] = [
                 'name' => (string) $name,
-                'value' => \substr(self::cell($raw), 0, 500),
+                'value' => $hidden ? '' : \substr(self::cell($raw), 0, 500),
                 'type' => \get_debug_type($raw),
                 'cast' => isset($casts[$name]) ? (\is_string($casts[$name]) ? $casts[$name] : \get_debug_type($casts[$name])) : null,
-                'hidden' => \in_array($name, $hidden, true),
+                'hidden' => $hidden,
                 'dirty' => \in_array($name, $dirty, true),
             ];
 
@@ -268,6 +286,33 @@ final class Values
             && $value instanceof \Illuminate\Database\Eloquent\Model;
     }
 
+    /** Hidden from the model's own array and JSON form, by $hidden or by not being in $visible. */
+    private static function isHidden(object $model, string $name): bool
+    {
+        $visible = $model->getVisible();
+
+        return \in_array($name, $model->getHidden(), true) || ($visible !== [] && ! \in_array($name, $visible, true));
+    }
+
+    /**
+     * A model's raw attributes without the hidden ones. No accessor, cast or
+     * $appends runs, so reading them never queries.
+     *
+     * @return array<string, mixed>
+     */
+    private static function attributes(object $model): array
+    {
+        $attributes = [];
+
+        foreach ($model->getAttributes() as $name => $raw) {
+            if (! self::isHidden($model, (string) $name)) {
+                $attributes[(string) $name] = $raw;
+            }
+        }
+
+        return $attributes;
+    }
+
     private static function summarise(mixed $value): string
     {
         if ($value === null) return 'null';
@@ -327,7 +372,17 @@ final class Values
         if ($value instanceof \BackedEnum) return (string) $value->value;
         if ($value instanceof \UnitEnum) return $value->name;
         if (self::isLazy($value)) return \get_debug_type($value);
-        if ($value instanceof \Stringable) return (string) $value;
+        // Models and collections are Stringable too, as their JSON: see below.
+        if ($value instanceof \Stringable && ! $value instanceof \Illuminate\Contracts\Support\Arrayable) return (string) $value;
+
+        // Through normalize(), so a model or collection in a cell is not asked for its toArray().
+        $budget = self::MAX_CELL * 8;
+
+        try {
+            $value = self::normalize($value, 0, $budget);
+        } catch (\LengthException) {
+            return \is_array($value) ? 'array(' . \count($value) . ')' : \get_debug_type($value);
+        }
 
         return \json_encode($value, \JSON_UNESCAPED_UNICODE | \JSON_INVALID_UTF8_SUBSTITUTE | \JSON_PARTIAL_OUTPUT_ON_ERROR) ?: \get_debug_type($value);
     }
@@ -348,7 +403,15 @@ final class Values
         if ($value instanceof \UnitEnum) return $value->name;
         if (\is_resource($value) || $value instanceof \Illuminate\Support\LazyCollection) return \get_debug_type($value);
 
-        if ($value instanceof \Illuminate\Contracts\Support\Arrayable) {
+        // Items are converted one at a time below, so the budget stops a large
+        // collection early instead of after all of it has been converted.
+        if (self::isModel($value)) {
+            $value = self::attributes($value) + \array_diff_key($value->getRelations(), \array_flip($value->getHidden()));
+        } elseif ($value instanceof \Illuminate\Support\Collection) {
+            $value = $value->all();
+        } elseif ($value instanceof \Illuminate\Pagination\AbstractPaginator || $value instanceof \Illuminate\Pagination\AbstractCursorPaginator) {
+            $value = ['data' => $value->items(), 'per_page' => $value->perPage()];
+        } elseif ($value instanceof \Illuminate\Contracts\Support\Arrayable) {
             $value = $value->toArray();
         } elseif ($value instanceof \JsonSerializable) {
             $value = $value->jsonSerialize();

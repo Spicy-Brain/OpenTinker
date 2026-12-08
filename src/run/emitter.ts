@@ -8,7 +8,14 @@ export class Emitter<T> {
     };
 
     fire(value: T): void {
-        for (const listener of [...this.listeners]) listener(value);
+        for (const listener of [...this.listeners]) {
+            // One failing listener must not leave the run lifecycle half-updated.
+            try {
+                listener(value);
+            } catch (error) {
+                console.error('OpenTinker listener failed', error);
+            }
+        }
     }
 
     dispose(): void {

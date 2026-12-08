@@ -55,6 +55,9 @@ export class TinkerSession {
     private ready = false;
     private disposed = false;
     private lastReady?: ReadyFrame;
+    /** Bumped by stop and restart, so a start they interrupted knows to give up. */
+    private generation = 0;
+    private executed = false;
     private readyWaiter?: {
         resolve: () => void;
         reject: (error: Error) => void;
@@ -82,6 +85,11 @@ export class TinkerSession {
         return this.lastReady?.capabilities ?? { fork: false, parser: false, database: false };
     }
 
+    /** Whether this worker process has run code since it started. */
+    get hasExecuted(): boolean {
+        return this.executed;
+    }
+
     nextId(prefix: string): string {
         return `${prefix}${++this.sequence}`;
     }
@@ -99,6 +107,7 @@ export class TinkerSession {
     async exec(request: Omit<ExecRequest, 'type'>): Promise<ResultFrame> {
         await this.ensureStarted();
         const settled = this.waitFor(request.id, 'result', 0);
+        this.executed = true;
         this.write({ type: 'exec', ...request });
         const frame = await settled;
         if (frame.type !== 'result') throw new Error('Unexpected response to a run');
@@ -143,6 +152,7 @@ export class TinkerSession {
 
     /** Hard stop: kills the worker process. */
     stop(reason = 'Run stopped by user'): void {
+        this.generation++;
         this.ready = false;
         this.lastReady = undefined;
         this.kill();
@@ -153,6 +163,7 @@ export class TinkerSession {
     }
 
     async restart(): Promise<void> {
+        this.generation++;
         this.kill();
         this.child = undefined;
         this.ready = false;
@@ -202,13 +213,19 @@ export class TinkerSession {
     }
 
     private async start(): Promise<void> {
+        const generation = this.generation;
         this.events.onStatus('starting');
         await this.transport.ensureWorker();
         if (this.disposed) throw new Error('Session closed during startup');
+        // Stopped while the worker was uploading: nothing may start after that.
+        if (generation !== this.generation) throw new Error('Cancelled while starting');
 
         const child = this.transport.spawn();
         this.child = child;
+        this.executed = false;
         this.decoder.reset();
+        // A write to a worker that just died must end the session, not the extension host.
+        child.stdin?.on('error', (error: Error) => this.handleExit(error.message, child));
         child.stdout?.setEncoding('utf8');
         child.stdout?.on('data', (chunk: string) => {
             if (this.child === child) this.handleChunk(chunk);
@@ -259,6 +276,9 @@ export class TinkerSession {
             const frame = parsed;
 
             if (frame.type === 'ready') {
+                // Only the handshake may say what this worker is. A later
+                // "ready" line is app output and must not change the environment.
+                if (!this.readyWaiter) continue;
                 if (frame.protocol !== PROTOCOL_VERSION) {
                     this.failStart(
                         new Error(
@@ -270,13 +290,19 @@ export class TinkerSession {
                 }
                 this.ready = true;
                 this.lastReady = frame;
-                if (this.readyWaiter) {
-                    clearTimeout(this.readyWaiter.timer);
-                    this.readyWaiter.resolve();
-                    this.readyWaiter = undefined;
-                }
+                clearTimeout(this.readyWaiter.timer);
+                this.readyWaiter.resolve();
+                this.readyWaiter = undefined;
                 this.events.onFrame(frame);
                 this.events.onStatus('ready');
+                continue;
+            }
+
+            // Once the worker has named its nonce, a JSON line without it is
+            // something the app printed, however much it looks like a frame.
+            const nonce = this.lastReady?.nonce;
+            if (nonce && (frame as { nonce?: unknown }).nonce !== nonce) {
+                this.events.onFrame({ type: 'output', id: null, text: stripAnsi(line) + '\n' });
                 continue;
             }
 

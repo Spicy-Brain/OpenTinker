@@ -87,18 +87,26 @@ final class ErrorFormatter
             return null;
         }
 
-        $vendor = \str_starts_with($file, $this->basePath . '/vendor/');
+        $vendor = \str_starts_with(self::slashes($file), self::slashes($this->basePath) . '/vendor/');
 
         return ['file' => $file, 'line' => $line, 'call' => $call, 'kind' => $vendor ? 'vendor' : 'app'];
     }
 
     private function isInternal(string $file): bool
     {
-        return $file === $this->workerFile
+        // Windows reports paths with backslashes.
+        $file = self::slashes($file);
+
+        return $file === self::slashes($this->workerFile)
             || \str_contains($file, '/vendor/psy/psysh/')
             || \str_contains($file, '/vendor/nikic/php-parser/')
             || \str_contains($file, '/opentinker/worker')
             || \str_contains($file, '/.opentinker/worker');
+    }
+
+    private static function slashes(string $path): string
+    {
+        return \str_replace('\\', '/', $path);
     }
 
     private function isInternalCall(string $call): bool

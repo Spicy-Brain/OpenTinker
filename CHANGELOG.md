@@ -25,7 +25,7 @@ and see what every line did.
   the first run. Scratch files can remember their own target.
 - One form for every kind of target, with a connection test.
 - Production guard: a red status bar item and scratch banner, and confirmation before
-  code that looks like it writes data or has side effects.
+  every production run, listing what the code looks like it will do.
 
 **Results**
 

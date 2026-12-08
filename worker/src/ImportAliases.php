@@ -5,19 +5,31 @@ declare(strict_types=1);
 namespace OpenTinker;
 
 /**
- * PsySH 0.12.22+ remembers `use` aliases between inputs and rejects any second
+ * PsySH remembers `use` aliases between inputs and rejects any second
  * declaration of an alias, even one pointing at the same name. Re-running a
  * file redeclares its imports, so blank out imports the session already has.
+ *
+ * 0.12.22+ keeps the aliases by type (class, function, constant). The releases
+ * just before it already reject a re-declared alias but keep one flat list.
  */
 final class ImportAliases
 {
     public static function withoutKnown(\Psy\CodeCleaner $cleaner, string $code): string
     {
-        if (\stripos($code, 'use') === false || ! \method_exists($cleaner, 'getAliasesByTypeForNamespace')) {
+        if (\stripos($code, 'use') === false) {
             return $code;
         }
 
-        $known = $cleaner->getAliasesByTypeForNamespace(null);
+        if (\method_exists($cleaner, 'getAliasesByTypeForNamespace')) {
+            $known = $cleaner->getAliasesByTypeForNamespace(null);
+            $typed = true;
+        } elseif (\method_exists($cleaner, 'getAliasesForNamespace')) {
+            $known = $cleaner->getAliasesForNamespace(null);
+            $typed = false;
+        } else {
+            return $code; // Older still: imports are neither remembered nor rejected.
+        }
+
         if ($known === []) return $code;
 
         $parser = SourceCode::parser();
@@ -37,7 +49,8 @@ final class ImportAliases
             $groupPrefix = $node instanceof \PhpParser\Node\Stmt\GroupUse ? $node->prefix->toString() . '\\' : '';
             foreach ($node->uses as $item) {
                 $type = $item->type !== \PhpParser\Node\Stmt\Use_::TYPE_UNKNOWN ? $item->type : $node->type;
-                $existing = $known[$type][\strtolower($item->getAlias()->toString())] ?? null;
+                $alias = \strtolower($item->getAlias()->toString());
+                $existing = $typed ? ($known[$type][$alias] ?? null) : ($known[$alias] ?? null);
                 $name = \ltrim($groupPrefix . $item->name->toString(), '\\');
                 if (! $existing instanceof \PhpParser\Node\Name || \strcasecmp(\ltrim($existing->toString(), '\\'), $name) !== 0) {
                     continue 2; // New or changed import: let PsySH handle it.

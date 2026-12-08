@@ -1,7 +1,8 @@
 # Run code from anywhere
 
-**Selection or line.** In any PHP file, select some code, or put the cursor on a line,
-and press **Cmd+Shift+Enter** (**Ctrl+Shift+Enter**). The file's `use` statements are
+**Selection or line.** In any PHP file, select some code and press **Cmd+Shift+Enter**
+(**Ctrl+Shift+Enter**). In a scratch file the same keys run the current line too, and
+**OpenTinker: Run Selection or Line** does that anywhere. The file's `use` statements are
 applied first, without running the rest of the file.
 
 **CodeLens.** Eloquent models get **Tinker this model**, and public methods that take no

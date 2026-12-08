@@ -256,7 +256,10 @@ export function toCsv(columns: string[], rows: string[][]): string {
 
 export function toMarkdown(columns: string[], rows: string[][]): string {
     const escape = (value: string): string =>
-        (value ?? '').replaceAll('|', '\\|').replace(/\r\n?|\n/g, ' ');
+        (value ?? '')
+            .replaceAll('\\', '\\\\')
+            .replaceAll('|', '\\|')
+            .replace(/\r\n?|\n/g, ' ');
     return [
         `| ${columns.map(escape).join(' | ')} |`,
         `| ${columns.map(() => '---').join(' | ')} |`,

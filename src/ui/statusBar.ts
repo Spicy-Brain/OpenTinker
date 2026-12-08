@@ -62,9 +62,13 @@ export class StatusBar implements vscode.Disposable {
             const env = environment && environment !== 'unknown' ? ` · ${environment}` : '';
             this.target.text = `${icon} ${target.name}${env}`;
             const tooltip = new vscode.MarkdownString(undefined, true);
-            tooltip.appendMarkdown(`**OpenTinker** runs code on **${target.name}**\n\n`);
-            tooltip.appendMarkdown(`${targetSummary(target)}\n\n`);
-            tooltip.appendMarkdown(`Environment: **${environment || target.environment}**`);
+            // Names and APP_ENV come from the target; appendText keeps them literal.
+            tooltip.appendMarkdown('**OpenTinker** runs code on ');
+            tooltip.appendText(target.name);
+            tooltip.appendMarkdown('\n\n');
+            tooltip.appendText(targetSummary(target));
+            tooltip.appendMarkdown('\n\nEnvironment: ');
+            tooltip.appendText(environment || target.environment);
             if (production) tooltip.appendMarkdown(' — production data');
             tooltip.appendMarkdown('\n\nClick to change target.');
             this.target.tooltip = tooltip;

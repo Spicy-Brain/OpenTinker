@@ -18,9 +18,9 @@ const EXPECTED = [
     'extension/dist/webview/results.css',
     'extension/media/icon.png',
     'extension/media/opentinker.svg',
-    'extension/media/walkthrough/run.jpg',
-    'extension/media/walkthrough/targets.jpg',
-    'extension/media/walkthrough/safety.jpg',
+    'extension/media/walkthrough/run.md',
+    'extension/media/walkthrough/targets.md',
+    'extension/media/walkthrough/safety.md',
     'extension/media/walkthrough/anywhere.md',
     'extension/media/walkthrough/setup.md',
 ];

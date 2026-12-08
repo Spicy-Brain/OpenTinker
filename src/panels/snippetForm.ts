@@ -11,7 +11,7 @@ export function collectSnippetParameters(
             'opentinker.snippetForm',
             `Run ${snippet.name}`,
             vscode.ViewColumn.Active,
-            { enableScripts: true, retainContextWhenHidden: true },
+            { enableScripts: true, retainContextWhenHidden: true, localResourceRoots: [] },
         );
         const nonce = randomUUID().replaceAll('-', '');
         const parameters = JSON.stringify(snippet.parameters).replaceAll('<', '\\u003c');

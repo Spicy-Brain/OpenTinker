@@ -150,7 +150,7 @@ final class TokenRewriter
         // Skip method and static calls such as $collection->dd() or Foo::dd(),
         // declarations and `new dd()`.
         for ($i = $index - 1; $i >= 0; $i--) {
-            if (\is_array($tokens[$i]) && $tokens[$i][0] === \T_WHITESPACE) {
+            if (\is_array($tokens[$i]) && \in_array($tokens[$i][0], self::IGNORABLE, true)) {
                 continue;
             }
 
@@ -164,7 +164,7 @@ final class TokenRewriter
         $count = \count($tokens);
 
         for ($i = $index + 1; $i < $count; $i++) {
-            if (\is_array($tokens[$i]) && $tokens[$i][0] === \T_WHITESPACE) {
+            if (\is_array($tokens[$i]) && \in_array($tokens[$i][0], self::IGNORABLE, true)) {
                 continue;
             }
 

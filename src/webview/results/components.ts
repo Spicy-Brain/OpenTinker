@@ -20,14 +20,47 @@ export interface Ctx {
     run(): RunView | null;
 }
 
+const DUMP_TAGS = new Set(['PRE', 'SPAN', 'SAMP', 'ABBR', 'A', 'CODE']);
+const DUMP_ATTRIBUTES = new Set(['class', 'title', 'data-depth', 'data-indent-pad']);
+
+/**
+ * Copies VarDumper's markup into `target`, keeping only the elements and
+ * attributes a dump uses. Anything else (images, styles, links out) becomes
+ * its text: the HTML crosses a process boundary, so it is not trusted.
+ */
+function copyDump(source: Node, target: Node): void {
+    for (const node of source.childNodes) {
+        if (node.nodeType === 3) {
+            target.appendChild(document.createTextNode(node.textContent ?? ''));
+            continue;
+        }
+        if (node.nodeType !== 1) continue;
+        const element = node as Element;
+        const tag = element.tagName.toUpperCase();
+        if (tag === 'SCRIPT' || tag === 'STYLE') continue;
+        if (!DUMP_TAGS.has(tag)) {
+            copyDump(element, target);
+            continue;
+        }
+        const copy = document.createElement(tag.toLowerCase());
+        for (const { name, value } of element.attributes) {
+            if (DUMP_ATTRIBUTES.has(name)) copy.setAttribute(name, value);
+        }
+        target.appendChild(copy);
+        copyDump(element, copy);
+    }
+}
+
 /**
  * VarDumper HTML without its bundled script: add our own expand/collapse
- * toggles to each nested level. The HTML comes from VarDumper, which escapes
- * every dumped value.
+ * toggles to each nested level.
  */
 export function dumpView(html: string): HTMLElement {
     const container = h('div', { class: 'dump' });
-    container.innerHTML = html;
+    // A template's content is inert: nothing in it loads or runs while parsed.
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    copyDump(template.content, container);
     for (const samp of container.querySelectorAll<HTMLElement>('samp[data-depth]')) {
         const collapsed = samp.classList.contains('sf-dump-compact');
         const toggle = h('button', {
@@ -326,7 +359,8 @@ export function tableView(table: TableValue): HTMLElement {
     return wrap;
 }
 
-const REMOTE_IMAGE = /(?:src|srcset|background)\s*=\s*["']?\s*https:|url\(\s*["']?\s*https:/i;
+const REMOTE_IMAGE =
+    /(?:src|srcset|background|poster|href)\s*=\s*["']?\s*https:|url\(\s*["']?\s*https:/i;
 
 /**
  * HTML in a sandboxed frame with no scripts. Remote images stay blocked until

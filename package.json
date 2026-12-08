@@ -251,13 +251,13 @@
                 "command": "opentinker.runSelection",
                 "key": "ctrl+shift+enter",
                 "mac": "cmd+shift+enter",
-                "when": "editorTextFocus && editorLangId == php"
+                "when": "editorTextFocus && editorLangId == php && (editorHasSelection || opentinker.isScratch)"
             },
             {
                 "command": "opentinker.stop",
                 "key": "ctrl+alt+c",
                 "mac": "cmd+alt+c",
-                "when": "opentinker.running"
+                "when": "opentinker.running && !findInputFocussed && !replaceInputFocussed"
             }
         ],
         "viewsContainers": {
@@ -467,11 +467,13 @@
                 "opentinker.timeoutMs": {
                     "type": "number",
                     "default": 30000,
+                    "minimum": 0,
                     "description": "Stop a run after this many milliseconds (0 to disable). With fresh sessions the worker stays running."
                 },
                 "opentinker.maxOutputBytes": {
                     "type": "number",
                     "default": 2097152,
+                    "minimum": 1024,
                     "description": "Maximum bytes of rendered output the webview keeps per run."
                 },
                 "opentinker.history.maxEntries": {
@@ -502,12 +504,12 @@
                 "opentinker.database.rollback": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Run code inside a database transaction and roll it back afterwards. Mail, queues, files and external calls are not rolled back."
+                    "description": "Run code inside a database transaction on each connection it uses and roll it back afterwards. Mail, queues, files and external calls are not rolled back."
                 },
                 "opentinker.fakeSideEffects": {
                     "type": "boolean",
                     "default": false,
-                    "markdownDescription": "Fake mail, notifications, queued and dispatched jobs, and requests made with Laravel's `Http` client during runs, and show what each statement would have sent. Needs Laravel. Events, files, cache and SDKs with their own HTTP clients stay real. Pair it with `#opentinker.database.rollback#` to try changes safely."
+                    "markdownDescription": "Fake what goes through Laravel's `Mail`, `Notification`, `Bus`, `Queue` and `Http` facades during runs, and show what each statement would have sent. Needs Laravel. Anything else stays real: events, files, cache, direct Guzzle or curl calls, and SDKs with their own HTTP clients (Stripe, Twilio, AWS). Pair it with `#opentinker.database.rollback#` to try changes safely."
                 },
                 "opentinker.production.confirm": {
                     "type": "string",
@@ -517,12 +519,13 @@
                         "never"
                     ],
                     "enumDescriptions": [
-                        "Ask before running code that looks like it changes data or has side effects.",
+                        "Ask only when the code looks like it changes data or has side effects. OpenTinker cannot see what your application's own methods do, so this can miss writes.",
                         "Ask before every run on production.",
                         "Never ask."
                     ],
-                    "default": "writes",
-                    "description": "When to confirm runs against a production environment (APP_ENV=production or a target marked production)."
+                    "default": "always",
+                    "scope": "machine",
+                    "description": "When to confirm runs against a production environment (an APP_ENV that looks like production, a target marked production, or an SSH server whose environment is unknown). Set in user settings only, so a project cannot turn it off for you."
                 },
                 "opentinker.results.location": {
                     "type": "string",
@@ -570,8 +573,7 @@
                         "title": "Run your first scratch file",
                         "description": "The Tinker window opens a scratch file beside its results. Write some PHP and press Cmd+Enter (Ctrl+Enter on Windows and Linux): each line's value appears at the end of the line, with model cards, tables and SQL in the results panel.\n[Open Tinker Window](command:opentinker.open)",
                         "media": {
-                            "image": "media/walkthrough/run.jpg",
-                            "altText": "A scratch file with values at the end of each line, and the results panel with a model card, a table and SQL."
+                            "markdown": "media/walkthrough/run.md"
                         },
                         "completionEvents": [
                             "onCommand:opentinker.run",
@@ -583,8 +585,7 @@
                         "title": "Choose where code runs",
                         "description": "The first run finds your app by itself: a Docker Compose service (Sail included), a running container, or local PHP. Add an SSH server, or give one scratch file its own target. Production targets turn red.\n[Choose Target](command:opentinker.selectTarget)",
                         "media": {
-                            "image": "media/walkthrough/targets.jpg",
-                            "altText": "The target form, with Docker Compose, Docker container, local PHP and SSH runtimes."
+                            "markdown": "media/walkthrough/targets.md"
                         },
                         "completionEvents": [
                             "onCommand:opentinker.selectTarget",
@@ -595,10 +596,9 @@
                     {
                         "id": "safety",
                         "title": "Try changes safely",
-                        "description": "Roll back database changes after each run, and fake mail, notifications, jobs and Laravel HTTP client calls to see what they would have sent without sending anything. On production, OpenTinker asks before code that writes.\n[Toggle Rollback](command:opentinker.toggleRollback)\n[Toggle Fake Side Effects](command:opentinker.toggleFakes)",
+                        "description": "Roll back database changes after each run, and fake mail, notifications, jobs and Laravel HTTP client calls to see what they would have sent without sending anything. On production, OpenTinker asks before every run.\n[Toggle Rollback](command:opentinker.toggleRollback)\n[Toggle Fake Side Effects](command:opentinker.toggleFakes)",
                         "media": {
-                            "image": "media/walkthrough/safety.jpg",
-                            "altText": "A result card listing an email and an HTTP request that were faked instead of sent."
+                            "markdown": "media/walkthrough/safety.md"
                         },
                         "completionEvents": [
                             "onCommand:opentinker.toggleRollback",
@@ -608,7 +608,7 @@
                     {
                         "id": "anywhere",
                         "title": "Run code from anywhere",
-                        "description": "Cmd+Shift+Enter (Ctrl+Shift+Enter) runs the selection or current line of any PHP file. CodeLens can tinker a model or run a method, and snippets with inputs live in .tinker/snippets for your team to share.\n[Save Snippet](command:opentinker.saveSnippet)",
+                        "description": "Select code in any PHP file and press Cmd+Shift+Enter (Ctrl+Shift+Enter) to run it. CodeLens can tinker a model or run a method, and snippets with inputs live in .tinker/snippets for your team to share.\n[Save Snippet](command:opentinker.saveSnippet)",
                         "media": {
                             "markdown": "media/walkthrough/anywhere.md"
                         },

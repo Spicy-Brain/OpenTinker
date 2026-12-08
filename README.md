@@ -5,8 +5,6 @@ A scratchpad for Laravel and PHP inside VS Code. Write code in a scratch file, p
 results panel with model cards, tables, dumps, SQL and errors. Code runs in your app's
 real runtime: Docker, local PHP or SSH.
 
-![A scratch file with results at the end of each line, and the results panel showing a model card, SQL and an N+1 warning](docs/images/hero.png)
-
 > OpenTinker is in preview. Please [report anything that doesn't work](https://github.com/Spicy-Brain/OpenTinker/issues).
 
 ## Features
@@ -18,10 +16,11 @@ real runtime: Docker, local PHP or SSH.
   timing, SQL and whether the result changed since the last run.
 - **Eloquent model cards, tables, dumps and previews** of mailables, responses and HTML.
 - **SQL insight** with bindings, timings and N+1 warnings.
-- **Safe production runs.** Production targets turn red, and runs ask first when the code
-  looks like it writes data. Database changes can be rolled back after each run.
-- **Fake side effects.** Mail, notifications, jobs and Laravel HTTP client calls can be
-  faked, and each result card shows what it would have sent, with a preview of each
+- **Safe production runs.** Production targets turn red, and every run asks first,
+  listing what the code looks like it will do. Database changes can be rolled back
+  after each run.
+- **Fake side effects.** What goes through Laravel's `Mail`, `Notification`, `Bus`,
+  `Queue` and `Http` facades can be faked, and each result card shows what it would have sent, with a preview of each
   email.
 - **Your real runtime.** Docker Compose (Sail included), `docker exec`, local PHP (Herd,
   Valet, Homebrew) or SSH, detected automatically on the first run.
@@ -30,8 +29,8 @@ real runtime: Docker, local PHP or SSH.
 
 ## Requirements
 
-- VS Code 1.90 or later. OpenTinker is also on Open VSX for Cursor, Windsurf and
-  VSCodium.
+- VS Code 1.90 or later. An Open VSX listing for Cursor, Windsurf and
+  VSCodium is planned.
 - A PHP project with its Composer dependencies installed, using **PHP 8.1 or later**
   where the app runs. Laravel 10–13 and plain Composer projects are tested.
 - **PsySH** in the project. Laravel apps have it through `laravel/tinker`; otherwise run
@@ -48,7 +47,7 @@ native Windows PHP is experimental.
 
 ## Getting started
 
-1. Open your project and run **OpenTinker: Open Tinker Window** (the flask icon in the
+1. Open your project and run **OpenTinker: Open Tinker Window** (the beaker icon in the
    activity bar, or the command palette). It opens a scratch file on the left and
    results on the right.
 2. Write PHP and press **Cmd+Enter** (macOS) or **Ctrl+Enter**, or click **▶ Run** in
@@ -66,15 +65,18 @@ than one real option. The chosen target shows in the status bar; click it to cha
 - **Keep session** (status bar, CodeLens or panel toggle) makes variables carry over
   between runs, like `artisan tinker`. **Reset session** clears it instantly.
 - **Stop** ends a run right away, and the app stays booted for the next run.
-- **Roll back database changes** (toggle) runs code in a transaction and undoes it, so
-  you can try `update()` or `delete()` safely. Mail, queues, files and external calls
-  are not rolled back.
+- **Roll back database changes** (toggle) runs code in a transaction on every database
+  connection it uses and undoes it, so you can try `update()` or `delete()` safely.
+  The result says when something could not be undone: a schema change, a commit inside
+  the run, or a table engine without transactions. Mail, queues, files and external
+  calls are not rolled back, and after-commit callbacks do not fire.
 - **Fake side effects** (toggle, Laravel only) captures mail instead of sending it, and
   swaps in Laravel's fakes for notifications, queued and dispatched jobs, and requests
-  made with Laravel's `Http` client. Nothing is sent; each statement's card lists what
-  it would have sent. Events, files and cache stay real, and queued listeners are
-  captured as jobs. SDKs that make their own HTTP requests (payment providers, for
-  example) are not faked. Together with rollback, you can try a whole workflow without
+  made with Laravel's `Http` client. Each statement's card lists what it would have
+  sent. Only what goes through those Laravel facades is faked: events, files and cache
+  stay real, queued listeners are captured as jobs, and code that calls a service
+  another way (Guzzle or curl directly, or an SDK such as Stripe, Twilio or AWS) still
+  makes real requests. Together with rollback, you can try a whole workflow without
   touching anything outside the run. If a target can't fake them, OpenTinker won't run
   with the toggle on.
 - `dd()` shows its values and ends the run cleanly. So do `exit()` and `die`, including
@@ -111,7 +113,8 @@ Results open beside the scratch file by default. Set `opentinker.results.locatio
 
 ## Running code from anywhere
 
-- **Cmd/Ctrl+Shift+Enter** runs the selection, or the current line, in any PHP file.
+- **Cmd/Ctrl+Shift+Enter** runs the selection in any PHP file (and the current line in
+  a scratch file). **OpenTinker: Run Selection or Line** runs the current line anywhere.
   Earlier top-level `use` statements from that file are applied without running the
   rest of it.
 - **Tinker this model** (CodeLens on Eloquent models) opens a scratch file that loads
@@ -139,14 +142,19 @@ production scratch and a local scratch can be open side by side. The CodeLens on
 
 ### Production safety
 
-A target counts as production when the app reports `APP_ENV=production` or the target
-is declared as production. Then:
+A target counts as production when the app's `APP_ENV` looks like production
+(`production`, `prod-eu`, `prd`, `live`) or the target is declared as production. Then:
 
 - the status bar item turns red, and scratch files get a red **PRODUCTION** band on
   line 1;
-- runs ask first when the code looks like it changes data or has side effects (saves,
-  updates, deletes, jobs, mail, Artisan commands, cache and file writes). Set
-  `opentinker.production.confirm` to `always` or `never` to change this.
+- every run asks first, and the prompt lists what the code looks like it will do
+  (saves, updates, deletes, raw SQL, jobs, mail, Artisan commands, cache and file
+  writes, shell commands). OpenTinker reads only the code you run, not what your
+  application's methods do, so treat the list as a hint. Set
+  `opentinker.production.confirm` in your user settings to `writes` to ask only when
+  something is found, or `never`. A project's own settings cannot change it.
+
+An SSH target whose environment is unknown is asked about in the same way.
 
 ![A production scratch file with a red PRODUCTION band, and a dialog asking before a run that updates records](docs/images/production.png)
 
@@ -206,7 +214,7 @@ scratch folder.
 | `opentinker.session.mode`           | `fresh`      | `fresh`: each run starts clean. `keep`: variables carry over |
 | `opentinker.database.rollback`      | `false`      | Roll back database changes after each run                    |
 | `opentinker.fakeSideEffects`        | `false`      | Fake mail, notifications, jobs and HTTP calls (Laravel)      |
-| `opentinker.production.confirm`     | `writes`     | When to confirm production runs: `writes`, `always`, `never` |
+| `opentinker.production.confirm`     | `always`     | When to confirm production runs: `writes`, `always`, `never` |
 | `opentinker.results.location`       | `beside`     | `beside` the scratch file or in the bottom `panel`           |
 | `opentinker.inlineResults`          | `true`       | Show results at the end of each line                         |
 | `opentinker.codeLens.runMethods`    | `true`       | Show Run method / Run function on callable methods           |
@@ -224,8 +232,8 @@ scratch folder.
 
 ### Keyboard shortcuts
 
-Cmd/Ctrl+Enter is bound only in scratch files, and Cmd/Ctrl+Shift+Enter in any PHP
-file. Other keymap extensions can take these keys (the IntelliJ IDEA keymap binds
+Cmd/Ctrl+Enter is bound only in scratch files, and Cmd/Ctrl+Shift+Enter in scratch
+files and wherever PHP is selected. Other keymap extensions can take these keys (the IntelliJ IDEA keymap binds
 Cmd/Ctrl+Enter to "insert line break"). **Check Setup** detects this and copies a
 keybinding for you to paste into `keybindings.json`:
 

@@ -9,7 +9,7 @@ Status legend: `[x]` implemented, `[~]` partly implemented, `[ ]` planned.
 - [x] Statement splitting with the app's php-parser; syntax errors before running
 - [x] Protocol v2 handshake with versions and capabilities
 - [x] Worker split into classes and built into one file
-- [x] Integration tests against real apps in CI (PHP 8.2–8.4, Laravel 10–13, PsySH
+- [x] Integration tests against real apps in CI (PHP 8.1–8.5, Laravel 10–13, PsySH
       before and after 0.12.22) and a real VS Code end-to-end suite
 - [x] Run controller with explicit states; `extension.ts` split into modules
 - [x] Saved targets with per-file targets, auto-detection and a single target form
@@ -48,7 +48,8 @@ See [wsl-support.md](wsl-support.md) for the full plan.
 
 ## Release
 
-- [x] Marketplace/Open VSX listing assets: PNG icon, screenshots, README, changelog
+- [x] Marketplace/Open VSX listing assets: PNG icon, README, changelog
+- [ ] Hero screenshot for the README and walkthrough images
 - [x] Release checklist and a release workflow that verifies and packages the VSIX (see
       [store-release-plan.md](store-release-plan.md))
 - [ ] Demo GIF

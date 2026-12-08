@@ -148,6 +148,8 @@ echo "Worker: PHP {$ready['php']}, " . ($ready['laravel'] ? "Laravel {$ready['la
 check('handshake reports protocol 2', ($ready['protocol'] ?? null) === 2, $ready);
 $fork = (bool) ($ready['capabilities']['fork'] ?? false);
 check('parser available', (bool) ($ready['capabilities']['parser'] ?? false), $ready);
+$nonce = $ready['nonce'] ?? null;
+check('the handshake carries a nonce', is_string($nonce) && strlen($nonce) >= 16, $ready);
 
 if (isset($options['base-path']) && ! isset($options['command']) && DIRECTORY_SEPARATOR === '/') {
     // Older workers used a predictable PsySH config dir in the shared temp dir,
@@ -171,6 +173,39 @@ if (isset($options['base-path']) && ! isset($options['command']) && DIRECTORY_SE
     @unlink("{$legacy}/config.php");
     @unlink($marker);
     @rmdir($legacy);
+
+    // A killed worker leaves its temp dir behind. The next boot removes ones
+    // older than a day, but nothing recent, held by a live worker or reached
+    // through a symlink.
+    $stale = "{$tmp}/opentinker-" . str_repeat('a', 16);
+    $recent = "{$tmp}/opentinker-" . str_repeat('b', 16);
+    $held = "{$tmp}/opentinker-" . str_repeat('c', 16);
+    $outside = "{$tmp}/outside";
+    $link = "{$tmp}/opentinker-" . str_repeat('d', 16);
+    foreach ([$stale, $recent, $held, $outside] as $dir) {
+        mkdir($dir, 0700);
+        touch("{$dir}/history");
+    }
+    $holding = fopen("{$held}/alive.lock", 'cb');
+    flock($holding, LOCK_EX);
+    symlink($outside, $link);
+    foreach ([$stale, $held, $outside] as $dir) {
+        touch($dir, time() - 3 * 86400);
+    }
+    $sweeper = new Worker('TMPDIR=' . escapeshellarg($tmp) . ' ' . $command);
+    check(
+        'stale temp dirs are swept at boot, live and recent ones kept, symlinks not followed',
+        ($sweeper->ready['type'] ?? '') === 'ready' && ! file_exists($stale) && is_dir($recent) && is_dir($held) && file_exists("{$outside}/history") && is_link($link),
+        glob("{$tmp}/*"),
+    );
+    $sweeper->close();
+    fclose($holding);
+    unlink($link);
+    foreach ([$recent, $held, $outside] as $dir) {
+        @unlink("{$dir}/history");
+        @unlink("{$dir}/alive.lock");
+        @rmdir($dir);
+    }
     @rmdir($tmp);
 }
 
@@ -216,7 +251,66 @@ if ($fork) {
     check('Stop cancels a running fresh run quickly', (result($stopped)['stopped'] ?? false) && microtime(true) - $started < 5, $stopped);
     $pong = $worker->request('ping');
     check('worker stays alive after Stop', result($pong)['type'] === 'pong', $pong);
+
+    if (function_exists('posix_kill') && function_exists('posix_setpgid')) {
+        // Stop ends what the run started too, not just the run's own process.
+        $worker->send(['type' => 'exec', 'id' => 'spawner', 'code' => "\$p = proc_open(['sleep', '30'], [], \$pipes);\necho 'pid:' . proc_get_status(\$p)['pid'];\nsleep(20);", 'mode' => 'statements', 'fresh' => true]);
+        $spawned = (int) substr(trim(printed($worker->until(fn ($f) => $f['type'] === 'output' && str_starts_with($f['text'], 'pid:'), 10))), 4);
+        $worker->send(['type' => 'cancel', 'id' => 'spawner']);
+        $worker->until(fn ($f) => $f['type'] === 'result' && $f['id'] === 'spawner', 10);
+        $deadline = microtime(true) + 3;
+        while (microtime(true) < $deadline && posix_kill($spawned, 0)) {
+            usleep(50_000);
+        }
+        check('Stop also ends processes the run started', $spawned > 0 && ! posix_kill($spawned, 0), $spawned);
+    }
+
+    // Standard input is the protocol stream. Run code reading it must get
+    // nothing, not the next request.
+    $worker->send(['type' => 'exec', 'id' => 'stdin', 'code' => "\$line = fgets(STDIN);\n\$rest = stream_get_contents(fopen('php://stdin', 'r'));\nvar_export([\$line, \$rest]);", 'mode' => 'statements', 'fresh' => true]);
+    $worker->send(['type' => 'ping', 'id' => 'after-stdin']);
+    $stdin = $worker->until(fn ($f) => $f['type'] === 'result' && $f['id'] === 'stdin', 10);
+    // The ping is answered while the run is busy, or right after it.
+    $afterStdin = ofType($stdin, 'pong') ?: ofType($worker->until(fn ($f) => $f['type'] === 'pong', 5), 'pong');
+    check('run code reading STDIN gets end of input, not protocol requests', lastOf($stdin, 'result')['ok'] && str_contains(preg_replace('/\s+/', '', printed($stdin)), "false,1=>''") && ($afterStdin[0]['id'] ?? null) === 'after-stdin', $stdin);
+
+    // The worker answers pings while a child writes frames far larger than a
+    // pipe buffer to the same stdout; no frame may be cut by another.
+    $worker->send(['type' => 'exec', 'id' => 'big', 'code' => "foreach (range(1, 30) as \$i) { dump(str_repeat('x', 90000)); }", 'mode' => 'statements', 'fresh' => true]);
+    for ($i = 0; $i < 60; $i++) {
+        $worker->send(['type' => 'ping', 'id' => "p{$i}"]);
+    }
+    $big = $worker->until(fn ($f) => $f['type'] === 'result' && $f['id'] === 'big', 30);
+    $pongs = count(ofType($big, 'pong'));
+    while ($pongs < 60) {
+        $more = $worker->until(fn ($f) => $f['type'] === 'pong', 10);
+        $big = array_merge($big, $more);
+        $pongs++;
+    }
+    check('frames from the worker and a running child never interleave', ofType($big, 'raw') === [] && count(ofType($big, 'dump')) === 30 && $pongs === 60, [ofType($big, 'raw'), count(ofType($big, 'dump')), $pongs]);
+    check('every frame repeats the handshake nonce', array_unique(array_column($big, 'nonce')) === [$nonce] && count(array_column($big, 'nonce')) === count($big), array_unique(array_column($big, 'nonce')));
 }
+
+// A top-level return ends the file like in PHP, also from inside a block.
+$returned = $worker->run("<?php\necho 'one';\nif (true) {\n    return 'early';\n}\necho 'never';");
+$returnedPlain = $worker->run("<?php\necho 'one';\nreturn;\necho 'never';\n");
+$notReturned = $worker->run("<?php\n\$f = function () { return 1; };\necho 'after';");
+check(
+    'a top-level return stops the run',
+    result($returned)['ok'] && str_contains(printed($returned), 'one') && ! str_contains(printed($returned), 'never') && (lastOf($returned, 'value')['short'] ?? null) === 'early'
+        && result($returnedPlain)['ok'] && ! str_contains(printed($returnedPlain), 'never')
+        && str_contains(printed($notReturned), 'after') && count(ofType($notReturned, 'statement')) === 2,
+    [$returned, $returnedPlain, $notReturned],
+);
+
+$loud = $worker->run("echo str_repeat('x', 6_000_000);\necho 'tail';", ['timeout' => 60]);
+$loudText = printed($loud);
+check('output is capped with a truncation marker', result($loud)['ok'] && strlen($loudText) < 5_100_000 && str_contains($loudText, 'Output truncated') && ! str_contains($loudText, 'tail'), strlen($loudText));
+$quiet = $worker->run("echo '';\nprint '';\n1;");
+check('empty output produces no frame', result($quiet)['ok'] && ofType($quiet, 'output') === [], ofType($quiet, 'output'));
+
+$commented = $worker->run("<?php\n\$c = new class { public function dd() { return 'method'; } };\n\$c-> /* not the helper */ dd();");
+check('a method named dd() after a comment is left alone', result($commented)['ok'] && (lastOf($commented, 'value')['short'] ?? null) === 'method', $commented);
 
 $worker->run("\$kept = 7;", ['fresh' => false]);
 $kept = $worker->run("\$kept * 6;", ['fresh' => false]);
@@ -306,6 +400,34 @@ if ($laravel) {
     $card = ofType($model, 'value')[0]['model'] ?? [];
     check('models render as a card', ($card['class'] ?? '') === 'App\\Models\\User' && in_array('name', array_column($card['attributes'] ?? [], 'name'), true), $model);
 
+    $secret = $worker->run("(new App\\Models\\User(['name' => 'Ada']))->forceFill(['remember_token' => 'tok-secret-123']);");
+    $secretCard = array_column(ofType($secret, 'value')[0]['model']['attributes'] ?? [], null, 'name');
+    check(
+        'hidden attributes keep their row but not their value',
+        ($secretCard['remember_token']['hidden'] ?? null) === true && ($secretCard['remember_token']['value'] ?? 'x') === '' && ($secretCard['name']['value'] ?? null) === 'Ada'
+            && ! str_contains(json_encode([ofType($secret, 'value')[0]['model'] ?? null, ofType($secret, 'value')[0]['copy'] ?? null]), 'tok-secret-123'),
+        $secret,
+    );
+
+    // Showing a value must not run the app's accessors or query: the table and
+    // copy views read raw attributes, and nothing they do is billed to the statement.
+    $inspected = $worker->run(<<<'PHP'
+<?php
+class OpenTinkerProbe extends Illuminate\Database\Eloquent\Model {
+    protected $guarded = [];
+    protected $appends = ['costly'];
+    public function getCostlyAttribute() { DB::select('select 1'); return 'computed'; }
+}
+collect([new OpenTinkerProbe(['a' => 1]), new OpenTinkerProbe(['a' => 2])]);
+PHP);
+    $inspectedValue = lastOf($inspected, 'value');
+    check(
+        'displaying models runs no accessors and no queries',
+        result($inspected)['ok'] && (lastOf($inspected, 'statement')['sql']['total'] ?? -1) === 0
+            && ($inspectedValue['table']['columns'] ?? null) === ['a'] && ! str_contains(json_encode([$inspectedValue['table'] ?? null, $inspectedValue['copy'] ?? null]), 'computed'),
+        $inspected,
+    );
+
     $n1 = $worker->run("foreach (range(1, 5) as \$i) { DB::select('select ? as n', [\$i]); }");
     $sql = ofType($n1, 'statement')[0]['sql'] ?? [];
     check('repeated queries are flagged', ($sql['total'] ?? 0) === 5 && ($sql['repeated'][0]['count'] ?? 0) === 5, $sql);
@@ -323,6 +445,44 @@ if ($laravel) {
             result($committed)['rolledBack'] === false && str_contains(printed($committed), 'may have been saved') && $afterCommit === (string) ((int) $before + 1),
             [$before, $afterCommit, $committed],
         );
+        // Every connection the run uses is rolled back, not just the default one.
+        $second = sys_get_temp_dir() . '/opentinker-it-' . bin2hex(random_bytes(4)) . '.sqlite';
+        touch($second);
+        $connect = "config(['database.connections.ot2' => ['driver' => 'sqlite', 'database' => " . var_export($second, true) . "]]);\n";
+        $worker->run($connect . "Schema::connection('ot2')->create('p', function (\$t) { \$t->id(); });");
+        $counts = fn (): string => ofType($worker->run($connect . "DB::table('opentinker_probe')->count() . '/' . DB::connection('ot2')->table('p')->count();"), 'value')[0]['short'] ?? '?';
+        $start = $counts();
+        $both = $worker->run($connect . "DB::table('opentinker_probe')->insertGetId([]);\nDB::connection('ot2')->table('p')->insertGetId([]);\nDB::connection('ot2')->transaction(fn () => DB::connection('ot2')->table('p')->insertGetId([]));", ['rollback' => true]);
+        check('rollback mode covers every connection the run uses', result($both)['ok'] && result($both)['rolledBack'] === true && $counts() === $start, [$start, $counts(), result($both)]);
+        $switched = $worker->run($connect . "DB::setDefaultConnection('ot2');\nDB::beginTransaction();\nDB::table('p')->insertGetId([]);", ['rollback' => true]);
+        check('rollback mode follows a change of default connection', result($switched)['ok'] && result($switched)['rolledBack'] === true && $counts() === $start, [$start, $counts(), result($switched)]);
+        $keptOnce = $worker->run($connect . "DB::connection('ot2')->table('p')->insertGetId([]);", ['rollback' => true, 'fresh' => false]);
+        $keptTwice = $worker->run($connect . "DB::connection('ot2')->table('p')->insertGetId([]);", ['rollback' => true, 'fresh' => false]);
+        check('rollback mode covers a kept session\'s connections on every run', result($keptOnce)['rolledBack'] === true && result($keptTwice)['rolledBack'] === true && $counts() === $start, [$start, $counts()]);
+        $overRolled = $worker->run($connect . "DB::rollBack();\nDB::table('opentinker_probe')->insertGetId([]);", ['rollback' => true]);
+        check('a run that rolls back the rollback transaction is covered again', result($overRolled)['rolledBack'] === true && $counts() === $start, [$start, $counts(), result($overRolled)]);
+        // Committing and beginning again restores the level but not the rows.
+        $recommitted = $worker->run($connect . "DB::connection('ot2')->table('p')->insertGetId([]);\nDB::connection('ot2')->commit();\nDB::connection('ot2')->beginTransaction();\nDB::connection('ot2')->table('p')->insertGetId([]);", ['rollback' => true]);
+        [$probeRows, $secondRows] = array_map('intval', explode('/', $start));
+        check(
+            'rollback mode is not fooled by a commit followed by a new transaction',
+            result($recommitted)['rolledBack'] === false && str_contains(implode(' ', result($recommitted)['notices'] ?? []), '[ot2]') && $counts() === $probeRows . '/' . ($secondRows + 1),
+            [$start, $counts(), result($recommitted)],
+        );
+        // A connection made behind a faked event dispatcher cannot be covered; say so.
+        $unseen = $worker->run($connect . "Event::fake();\nDB::purge('ot2');\nDB::connection('ot2')->table('p')->insertGetId([]);\n1;", ['rollback' => true]);
+        check('rollback mode never claims a connection it could not cover', result($unseen)['rolledBack'] === false && str_contains(printed($unseen), 'could not cover connection [ot2]'), result($unseen));
+        $leaky = $worker->run("config(['mail.default' => 'array']);\nMail::raw('x', fn (\$m) => \$m->to('ada@example.com')->subject('s'));\nDB::afterCommit(fn () => null);", ['rollback' => true]);
+        $leakyNotices = implode(' ', result($leaky)['notices'] ?? []);
+        check(
+            'rollback without fakes says what was really sent and what never ran',
+            result($leaky)['rolledBack'] === true && str_contains($leakyNotices, 'really sent 1 email') && str_contains($leakyNotices, 'after-commit') && str_contains(printed($leaky), 'really sent 1 email'),
+            result($leaky),
+        );
+        $silent = $worker->run("config(['mail.default' => 'array']);\nMail::raw('x', fn (\$m) => \$m->to('ada@example.com')->subject('s'));", ['rollback' => true, 'fake' => true]);
+        check('rollback with fakes has nothing to warn about', result($silent)['rolledBack'] === true && ! isset(result($silent)['notices']), result($silent));
+        unlink($second);
+
         $worker->run("Schema::dropIfExists('opentinker_probe');");
     }
 
@@ -370,6 +530,51 @@ PHP;
     check('a job dispatched on the last line is captured by that line', array_column(ofType($lastDispatch, 'statement')[1]['sideEffects'] ?? [], 'kind') === ['job'], $lastDispatch);
     $afterFakes = lastOf($worker->run($probe, ['fresh' => false]), 'value')['short'] ?? 'y';
     check('a kept session gets the real services back after a run with fakes', str_starts_with($realServices, 'real ') && $realServices === $afterFakes, [$realServices, $afterFakes]);
+
+    // A pending dispatch held in a variable goes out when the variable goes: at the
+    // end of the run, while the fakes are still in place, and not some time later.
+    foreach (['fresh' => true, 'kept-session' => false] as $mode => $fresh) {
+        $heldDispatch = $worker->run("<?php\n\$pending = dispatch(fn () => null);\n'done';", ['fake' => true, 'fresh' => $fresh]);
+        check("a {$mode} run captures a dispatch still held in a variable", array_column(lastOf($heldDispatch, 'statement')['sideEffects'] ?? [], 'kind') === ['job'], $heldDispatch);
+    }
+    $stillHeld = $worker->run("isset(\$pending) ? 'held' : 'released';", ['fresh' => false]);
+    check('a kept session does not keep a pending dispatch for later', (lastOf($stillHeld, 'value')['short'] ?? null) === 'released', $stillHeld);
+
+    $rawPush = $worker->run("Queue::pushRaw('{\"displayName\":\"OpenTinkerRaw\"}', 'emails');", ['fake' => true]);
+    check('raw queue pushes are reported', str_contains(lastOf($rawPush, 'statement')['sideEffects'][0]['summary'] ?? '', 'Raw queue payload OpenTinkerRaw (queue emails)'), $rawPush);
+
+    // Services first built during a faked run must not keep a fake afterwards.
+    $worker->run("app('mailer');\napp()->instance('opentinker.holder', (object) ['bus' => app(Illuminate\\Contracts\\Bus\\Dispatcher::class)]);", ['fake' => true, 'fresh' => false]);
+    $leftover = $worker->run("get_class(app('mailer')->getSymfonyTransport()) . '|' . (app()->bound('opentinker.holder') ? 'kept' : 'forgotten');", ['fresh' => false]);
+    $leftoverValue = lastOf($leftover, 'value')['short'] ?? '';
+    check('services built during a faked run are rebuilt without the fakes', ! str_contains($leftoverValue, 'ArrayTransport') && str_ends_with($leftoverValue, '|forgotten'), $leftoverValue);
+
+    // MAIL_URL overrides a mailer's transport, so the fakes must take it out of
+    // play; Mail::build() makes a mailer from its own config. Port 9 discards, and
+    // nothing may even try to connect.
+    $urlWorker = new Worker('MAIL_MAILER=smtp MAIL_URL=' . escapeshellarg('smtp://user:secret@127.0.0.1:9') . ' ' . $command);
+    $transports = "get_class(app('mail.manager')->mailer()->getSymfonyTransport()) . '|' . json_encode(config('mail.mailers.smtp.url'));";
+    $urlBefore = lastOf($urlWorker->run($transports, ['fresh' => false]), 'value')['short'] ?? 'x';
+    $urlCode = <<<'PHP'
+<?php
+Mail::raw('Hello', fn ($m) => $m->to('ada@example.com')->subject('Default'));
+Mail::mailer('smtp')->raw('Hello', fn ($m) => $m->to('ada@example.com')->subject('Named'));
+method_exists(app('mail.manager'), 'build')
+    ? Mail::build(['transport' => 'smtp', 'host' => '127.0.0.1', 'port' => 9])->raw('Hello', fn ($m) => $m->from('me@example.com')->to('ada@example.com')->subject('On demand'))
+    : Mail::raw('Hello', fn ($m) => $m->to('ada@example.com')->subject('On demand'));
+PHP;
+    foreach (['fresh' => true, 'kept-session' => false] as $mode => $fresh) {
+        $urlRun = $urlWorker->run($urlCode, ['fake' => true, 'fresh' => $fresh, 'timeout' => 20]);
+        $urlSummaries = array_map(fn (array $statement) => $statement['sideEffects'][0]['summary'] ?? null, ofType($urlRun, 'statement'));
+        check(
+            "a {$mode} run with fakes captures mail despite MAIL_URL, also from on-demand mailers",
+            result($urlRun)['ok'] && $urlSummaries === ['"Default" to ada@example.com', '"Named" to ada@example.com', '"On demand" to ada@example.com'],
+            $urlRun,
+        );
+    }
+    $urlAfter = lastOf($urlWorker->run($transports, ['fresh' => false]), 'value')['short'] ?? 'y';
+    check('the mail configuration is back as it was after a run with fakes', str_contains($urlBefore, 'EsmtpTransport') && str_contains($urlBefore, '127.0.0.1') && $urlBefore === $urlAfter, [$urlBefore, $urlAfter]);
+    $urlWorker->close();
 }
 
 if (! $laravel) {
@@ -385,8 +590,11 @@ if (! $laravel) {
 
 if ($fork && isset($options['base-path']) && ! isset($options['command']) && function_exists('posix_kill')) {
     // Children must not outlive the worker, whether it is signalled or its input closes.
-    foreach (['a termination signal' => SIGTERM, 'end of input' => null] as $how => $signal) {
-        $doomed = new Worker($command);
+    $doomedTmp = sys_get_temp_dir() . '/opentinker-it-' . bin2hex(random_bytes(4));
+    mkdir($doomedTmp, 0700);
+    foreach (['a termination signal' => SIGTERM, 'end of input' => null, 'being killed' => SIGKILL] as $how => $signal) {
+        // A killed worker cannot remove its temp dir, so give these their own.
+        $doomed = new Worker('TMPDIR=' . escapeshellarg($doomedTmp) . ' ' . $command);
         $sessionPid = (int) trim(printed($doomed->run('echo getmypid();', ['fresh' => false])));
         $doomed->send(['type' => 'exec', 'id' => 'doomed', 'code' => "echo getmypid();\nsleep(30);", 'mode' => 'statements', 'fresh' => true]);
         $runPid = (int) trim(printed($doomed->until(fn (array $f) => $f['type'] === 'output' && ctype_digit(trim($f['text'])), 10)));
@@ -398,6 +606,7 @@ if ($fork && isset($options['base-path']) && ! isset($options['command']) && fun
         check("run and kept-session processes end with the worker on {$how}", $runPid > 0 && $sessionPid > 0 && ! posix_kill($runPid, 0) && ! posix_kill($sessionPid, 0), [$runPid, $sessionPid]);
         $doomed->close();
     }
+    exec('rm -rf ' . escapeshellarg($doomedTmp));
 }
 
 if ($fork && isset($options['base-path']) && ! isset($options['command']) && function_exists('posix_setrlimit') && function_exists('pcntl_exec') && posix_geteuid() !== 0) {

@@ -9,6 +9,8 @@ export interface FakeOptions {
     fakes?: boolean;
     env?: string;
     protocol?: number;
+    /** Sent on the ready frame and every frame after it, as real workers do. */
+    nonce?: string;
     /** Runs that should hang until cancelled. */
     hang?: (code: string) => boolean;
 }
@@ -56,7 +58,8 @@ export class FakeWorker extends EventEmitter {
     }
 
     send(frame: object): void {
-        this.stdout.write(JSON.stringify(frame) + '\n');
+        const nonce = this.options.nonce;
+        this.stdout.write(JSON.stringify(nonce ? { ...frame, nonce } : frame) + '\n');
     }
 
     kill(): boolean {
