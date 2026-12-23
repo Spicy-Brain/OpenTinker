@@ -22,6 +22,9 @@ final class Runner
     /** Fakes for the current run, when it asked for them. */
     private ?SideEffects $effects = null;
 
+    /** Rows the current run changed, when it runs in rollback mode. */
+    private ?RowChanges $changes = null;
+
     /** The run's variables, when they had to be read before the end of the run. */
     private ?array $scopeFrame = null;
 
@@ -108,7 +111,8 @@ final class Runner
             }
         }
 
-        $transactions = $run['rollback'] && $this->hasDatabase ? new Transactions($effects === null) : null;
+        $this->changes = $run['rollback'] && $this->hasDatabase ? new RowChanges() : null;
+        $transactions = $this->changes !== null ? new Transactions($effects === null, $this->changes) : null;
         $rolledBack = null;
         $notices = [];
         $problem = $transactions?->start();
@@ -149,6 +153,7 @@ final class Runner
                 $this->capture->setLine($line);
                 $this->capture->resetCount();
                 $this->sql->reset();
+                $this->changes?->startStatement();
                 ExitCalledException::$raised = null;
                 $transactions?->sweep();
 
@@ -341,7 +346,7 @@ final class Runner
     private function finish(string $id, float $startedAt, int $statements, bool $failed, ?bool $rolledBack, ?string $ended, ?bool $faked = null, array $notices = []): void
     {
         $this->protocol->requestId = null;
-        $this->protocol->send(($notices === [] ? [] : ['notices' => $notices]) + [
+        $this->protocol->send(($notices === [] ? [] : ['notices' => $notices]) + ($this->changes?->total() ?? []) + [
             'type' => 'result',
             'id' => $id,
             'ok' => ! $failed,
@@ -452,6 +457,7 @@ final class Runner
         $sideEffects = SqlCollector::quietly(fn (): array => $this->effects?->collect() ?? []);
 
         if ($sideEffects !== []) $frame['sideEffects'] = $sideEffects;
+        if ($stmt > 0) $frame += $this->changes?->statement() ?? [];
         if ($exit !== null) $frame['exit'] = $exit;
         if ($import) $frame['import'] = true;
         if ($short !== null) $frame['short'] = $short;
@@ -505,7 +511,7 @@ final class Transactions
     private bool $finishing = false;
 
     /** @param bool $watchEffects fakes are off, so count what the run sends for real */
-    public function __construct(private readonly bool $watchEffects)
+    public function __construct(private readonly bool $watchEffects, private readonly RowChanges $changes)
     {
     }
 
@@ -589,6 +595,7 @@ final class Transactions
         }
 
         $this->covered = [];
+        $this->changes->detach();
 
         if (self::$active === $this) {
             self::$active = null;
@@ -640,6 +647,7 @@ final class Transactions
             $base = $connection->transactionLevel();
             $connection->beginTransaction();
             $this->covered[$id] = ['connection' => $connection, 'base' => $base];
+            $this->changes->attach($connection->getPdo(), self::name($connection));
         } finally {
             unset($this->beginning[$id]);
         }
@@ -684,11 +692,24 @@ final class Transactions
         $events->listen($connections . 'TransactionCommitted', static function ($event): void {
             self::$active?->ended($event->connection, true);
         });
+        $events->listen($connections . 'TransactionBeginning', static function ($event): void {
+            $active = self::$active;
+
+            if ($active !== null && ! isset($active->beginning[\spl_object_id($event->connection)])) {
+                $active->changes->began(self::name($event->connection), $event->connection->transactionLevel());
+            }
+        });
         $events->listen($connections . 'TransactionRolledBack', static function ($event): void {
-            self::$active?->ended($event->connection, false);
+            $active = self::$active;
+
+            if ($active !== null && ! $active->finishing) {
+                $active->changes->rolledBack(self::name($event->connection), $event->connection->transactionLevel());
+                $active->ended($event->connection, false);
+            }
         });
         $events->listen($connections . 'QueryExecuted', static function ($event): void {
             self::$active?->executed($event->connection);
+            self::$active?->changes->announce((string) $event->sql);
         });
 
         foreach ([

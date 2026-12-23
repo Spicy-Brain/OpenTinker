@@ -7,15 +7,20 @@ export interface FakeOptions {
     fork?: boolean;
     /** Whether the app can fake side effects (Laravel). */
     fakes?: boolean;
+    database?: boolean;
     env?: string;
     protocol?: number;
     /** Sent on the ready frame and every frame after it, as real workers do. */
     nonce?: string;
+    /** Files that changed since the app booted, one list per check. None once used up. */
+    changed?: string[][];
+    /** Files a kept session reports as changed since it loaded them. */
+    stale?: string[];
     /** Runs that should hang until cancelled. */
     hang?: (code: string) => boolean;
 }
 
-/** Speaks enough of protocol v2 to exercise sessions and the run controller. */
+/** Speaks enough of protocol v3 to exercise sessions and the run controller. */
 export class FakeWorker extends EventEmitter {
     readonly stdin = new PassThrough();
     readonly stdout = new PassThrough();
@@ -39,7 +44,7 @@ export class FakeWorker extends EventEmitter {
         queueMicrotask(() =>
             this.send({
                 type: 'ready',
-                protocol: options.protocol ?? 2,
+                protocol: options.protocol ?? 3,
                 php: '8.3.0',
                 framework: 'laravel',
                 laravel: '12.0.0',
@@ -50,7 +55,7 @@ export class FakeWorker extends EventEmitter {
                 capabilities: {
                     fork: options.fork ?? true,
                     parser: true,
-                    database: true,
+                    database: options.database ?? true,
                     fakes: options.fakes ?? true,
                 },
             }),
@@ -84,6 +89,12 @@ export class FakeWorker extends EventEmitter {
                     pid: 1,
                 });
                 break;
+            case 'changes': {
+                const files = this.options.changed?.shift() ?? [];
+                const hashes = Object.fromEntries(files.map((file) => [file, 'new']));
+                this.send({ type: 'changes', id, files, ...(files.length ? { hashes } : {}) });
+                break;
+            }
             case 'log':
                 this.send({ type: 'log', id, path: 'laravel.log', lines: 'hello' });
                 break;
@@ -121,6 +132,8 @@ export class FakeWorker extends EventEmitter {
             case 'exec': {
                 const code = String(request.code);
                 if (this.options.hang?.(code)) break;
+                if (this.options.stale && !request.fresh)
+                    this.send({ type: 'stale', id, files: this.options.stale });
                 this.send({
                     type: 'value',
                     id,

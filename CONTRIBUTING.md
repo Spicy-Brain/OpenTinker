@@ -21,7 +21,12 @@ npm run watch        # extension, results front end and dist/worker.php
 | `npm test`                                                  | Unit tests, including the front end in happy-dom |
 | `php test/workerFeatures.php`                               | Worker transforms without an app                 |
 | `php test/integration/worker.php --base-path=/path/to/app`  | The real worker against an app                   |
+| `node test/integration/transports/run.mjs`                  | Local, Docker, Compose and SSH, for real         |
+| `node test/integration/agent.mjs /path/to/throwaway-app`    | The AI agent server against an app               |
 | `node test/e2e/run.mjs /path/to/throwaway-app --reset`      | A real VS Code driving the extension             |
+
+The transports test needs Docker and `ssh`. It starts one container on 127.0.0.1, with
+its own keys and known hosts, and removes it afterwards.
 
 `test/integration/worker.php` also accepts `--command="docker compose exec -T app php
 /tmp/worker.php --base-path=/var/www"` and `--no-writes` for a real database. The
@@ -44,6 +49,7 @@ before and after 0.12.22.
 - [`src/targets`](src/targets): targets and runtime detection.
 - [`src/session`](src/session): the worker session and its transports (local, Docker
   Compose, docker exec, SSH).
+- [`src/agent`](src/agent): the MCP server that lets AI agents run code, and its limits.
 - [`src/ui`](src/ui) and [`src/views`](src/views): the VS Code surfaces.
 - [`src/webview/results`](src/webview/results): the results front end, bundled on its
   own and tested in happy-dom.

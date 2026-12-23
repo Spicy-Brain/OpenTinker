@@ -15,7 +15,16 @@ use Throwable;
  * children and never in this process; without it they run in-process.
  */
 
+$startedAt = \microtime(true);
+
 \ini_set('display_errors', 'stderr');
+
+// Every run must see the code as it is on disk. An opcode cache that does not
+// check file times (common in production images) would serve old versions.
+@\ini_set('opcache.enable', '0');
+
+// First in line, before the app registers its own.
+FatalReport::register();
 
 // Only forked runs read standard input next to the worker.
 if (Forker::supported()) {
@@ -274,6 +283,13 @@ $runner = new Runner(
 
 $environment = $app !== null ? $app->environment() : ((string) (\getenv('APP_ENV') ?: 'unknown'));
 
+$loadedFiles = new LoadedFiles($basePath, $startedAt, \array_values(\array_unique([
+    ...($app !== null ? [$app->environmentFilePath()] : []),
+    $basePath . '/.env',
+    $basePath . '/.env.local',
+    $basePath . '/.env.' . \preg_replace('/[^\w.-]/', '', $environment),
+])));
+
 $ready = [
     'type' => 'ready',
     'protocol' => Protocol::VERSION,
@@ -317,8 +333,16 @@ $closeConnections = static function () use ($app): void {
 };
 
 /** Runs one exec request; progress reports statements to a supervising parent. */
-$execute = static function (array $run, ?callable $progress = null) use ($runner, $protocol): void {
+$execute = static function (array $run, ?callable $progress = null) use ($runner, $protocol, $loadedFiles): void {
     $runner->onStatement($progress);
+    $kept = ! (bool) ($run['fresh'] ?? true);
+    $runStartedAt = \microtime(true);
+
+    // A fresh run starts from a process the extension checked beforehand; a
+    // kept session cannot be replaced without losing its variables, so say so.
+    if ($kept && ($changed = $loadedFiles->changed()) !== []) {
+        $protocol->send(['type' => 'stale', 'id' => (string) ($run['id'] ?? ''), 'files' => $changed]);
+    }
 
     try {
         $runner->run([
@@ -335,7 +359,7 @@ $execute = static function (array $run, ?callable $progress = null) use ($runner
             'type' => 'error',
             'id' => (string) ($run['id'] ?? ''),
             'ok' => false,
-            'errorClass' => $throwable::class,
+            'errorClass' => ClassName::of($throwable),
             'message' => $throwable->getMessage(),
             'scratchLine' => 1,
             'frames' => [],
@@ -343,12 +367,16 @@ $execute = static function (array $run, ?callable $progress = null) use ($runner
         ]);
         $protocol->send(['type' => 'result', 'id' => (string) ($run['id'] ?? ''), 'ok' => false, 'failed' => true, 'statements' => 0, 'ms' => 0, 'memory' => \memory_get_usage(true)]);
     }
+
+    if ($kept) {
+        $loadedFiles->extend($runStartedAt);
+    }
 };
 
 $forker = null;
 
 /** @param array<string, mixed> $request */
-$serviceRequest = static function (array $request, bool $busy) use (&$forker, $protocol, $shell, $scopeReader, $app, $basePath, $ready): void {
+$serviceRequest = static function (array $request, bool $busy) use (&$forker, $protocol, $shell, $scopeReader, $app, $basePath, $ready, $loadedFiles): void {
     $type = $request['type'] ?? null;
     $id = (string) ($request['id'] ?? '');
 
@@ -396,6 +424,13 @@ $serviceRequest = static function (array $request, bool $busy) use (&$forker, $p
     if ($type === 'reset') {
         $forker?->resetSession();
         $protocol->send(['type' => 'reset', 'id' => $id, 'ok' => $forker !== null]);
+
+        return;
+    }
+
+    if ($type === 'changes') {
+        $files = $loadedFiles->changed(\is_array($request['before'] ?? null) ? $request['before'] : []);
+        $protocol->send(['type' => 'changes', 'id' => $id, 'files' => $files] + ($files === [] ? [] : ['hashes' => $loadedFiles->hashes()]));
 
         return;
     }

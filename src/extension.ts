@@ -3,7 +3,7 @@ import { OpenTinkerApp } from './app';
 import type { CallableTarget } from './run/callable';
 import type { RunRecord } from './state/runStore';
 import type { Snippet } from './state/snippetStore';
-import type { Target } from './targets/target';
+import { RecentItem, ScratchItem, SnippetItem } from './views/opentinkerView';
 
 let app: OpenTinkerApp | undefined;
 
@@ -43,22 +43,34 @@ export function activate(context: vscode.ExtensionContext): OpenTinkerApp | unde
     command('opentinker.runClipboard', () => current.runClipboard());
     command('opentinker.runCallable', (target: CallableTarget) => current.runCallable(target));
     command('opentinker.stop', () => current.controller.stop());
-    command('opentinker.rerun', () => current.rerunDisplayed());
+    // Buttons and menus on sidebar rows pass the row, so unwrap it.
+    command('opentinker.rerun', (row?: unknown) =>
+        row instanceof RecentItem ? current.rerun(row.record) : current.rerunDisplayed(),
+    );
 
     command('opentinker.newScratch', () => current.newScratch());
     command('opentinker.openScratch', (uri?: vscode.Uri) => current.openScratch(uri));
+    command('opentinker.runScratchFile', (row?: unknown) =>
+        row instanceof ScratchItem ? current.runScratchFile(row.uri) : current.runScratch(),
+    );
+    command('opentinker.deleteScratch', (row?: unknown) =>
+        row instanceof ScratchItem ? current.deleteScratch(row.uri) : undefined,
+    );
     command('opentinker.tinkerModel', (className: string) => current.tinkerModel(className));
 
     command('opentinker.selectTarget', () => current.selectTarget());
-    command('opentinker.selectTargetForFile', (uri?: vscode.Uri) =>
-        current.selectTargetForFile(uri),
+    command('opentinker.selectTargetForFile', (file?: unknown) =>
+        current.selectTargetForFile(
+            file instanceof ScratchItem ? file.uri : file instanceof vscode.Uri ? file : undefined,
+        ),
     );
     command('opentinker.newTarget', () => current.editTarget());
-    command('opentinker.editTarget', (target?: Target) => {
-        const selected = target ?? current.currentTarget();
+    command('opentinker.editTarget', () => {
+        const selected = current.currentTarget();
         return selected ? current.editTarget(selected) : current.selectTarget();
     });
 
+    command('opentinker.runOptions', () => current.pickRunOptions());
     command('opentinker.toggleSessionMode', () => current.toggleSessionMode());
     command('opentinker.toggleRollback', () => current.toggleRollback());
     command('opentinker.toggleFakes', () => current.toggleFakes());
@@ -66,11 +78,16 @@ export function activate(context: vscode.ExtensionContext): OpenTinkerApp | unde
 
     command('opentinker.saveSnippet', () => current.saveSnippet());
     command('opentinker.runSnippet', (snippet?: Snippet) => current.runSnippet(snippet));
-    command('opentinker.openSnippet', (snippet?: Snippet) => current.openSnippet(snippet));
+    command('opentinker.openSnippet', (row?: unknown) =>
+        current.openSnippet(row instanceof SnippetItem ? row.snippet : undefined),
+    );
 
     command('opentinker.openRecent', (record?: RunRecord) => current.openRecent(record));
     command('opentinker.searchHistory', () => current.searchHistory());
     command('opentinker.clearHistory', () => current.clearHistory());
+
+    command('opentinker.connectAgent', () => current.connectAgent());
+    command('opentinker.disconnectAgents', () => current.disconnectAgents());
 
     command('opentinker.doctor', () => current.doctor());
     command('opentinker.getStarted', () =>

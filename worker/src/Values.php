@@ -233,7 +233,7 @@ final class Values
         $key = $value->getKey();
 
         return [
-            'class' => $value::class,
+            'class' => ClassName::of($value),
             'key' => \is_scalar($key) ? (string) $key : null,
             'keyName' => $value->getKeyName(),
             'table' => $value->getTable(),
@@ -327,19 +327,22 @@ final class Values
             return \class_basename($value) . ($key !== null && \is_scalar($key) ? ' #' . $key : '');
         }
 
+        // The dump has the full class name; one line has no room for a namespace.
+        $name = \basename(\str_replace('\\', '/', \get_debug_type($value)));
+
         if (self::isLazy($value)) {
-            return \get_debug_type($value);
+            return $name;
         }
 
         if ($value instanceof \Countable) {
-            return \get_debug_type($value) . '(' . \count($value) . ')';
+            return $name . '(' . \count($value) . ')';
         }
 
         if ($value instanceof \Stringable) {
             return self::clip((string) $value);
         }
 
-        return \get_debug_type($value);
+        return $name;
     }
 
     /** One line of at most SHORT_WIDTH columns, without copying a huge string first. */

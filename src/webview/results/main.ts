@@ -1,3 +1,4 @@
+import { normalizeEnvironment } from '../../shared/environment';
 import type {
     HostMessage,
     PanelAction,
@@ -10,23 +11,28 @@ import {
     copyMenu,
     dumpView,
     errorView,
+    outcomeView,
     sideEffectsView,
     sqlView,
     valueView,
     type Ctx,
 } from './components';
-import { button, h } from './dom';
+import { button, commandKey, h, iconButton, shortClass, shortcut } from './dom';
+import { icon } from './icons';
 import {
     applyFrame,
     beginRun,
+    changeText,
+    detailTexts,
     emptyContext,
     emptyRun,
-    environmentClass,
     excerpt,
     formatMs,
     isHidden,
     orderedCards,
+    outcomes,
     sourceLine,
+    statusText,
     summaryText,
     type Card,
     type RunModel,
@@ -69,6 +75,21 @@ const SEARCHABLE = [
     '.side-effect-summary',
 ].join(', ');
 
+/** Below this many variables a filter box is only in the way. */
+const FILTER_FROM = 8;
+
+interface Switch {
+    root: HTMLLabelElement;
+    input: HTMLInputElement;
+}
+
+/** A labelled on/off switch. The host answers with the new state. */
+function toggle(label: string, onChange: () => void): Switch {
+    const input = h('input', { attrs: { type: 'checkbox', role: 'switch', switch: '' } });
+    input.addEventListener('change', onChange);
+    return { root: h('label', { class: 'switch' }, input, h('span', { text: label })), input };
+}
+
 export class ResultsApp {
     private model: RunModel = emptyRun();
     private context: PanelContext = emptyContext();
@@ -80,25 +101,22 @@ export class ResultsApp {
     /** The welcome or "no output" message shown instead of cards. */
     private placeholder?: HTMLElement;
     private announced = '';
+    private noteId = '';
     private readonly ctx: Ctx;
 
     private readonly el = {
-        title: h('h1', { class: 'title', text: 'OpenTinker' }),
-        environment: h('span', { class: 'pill env' }),
-        target: h('button', { class: 'pill target', attrs: { type: 'button' } }),
-        mode: h('button', { class: 'pill mode', attrs: { type: 'button' } }),
-        rollback: h('button', { class: 'pill rollback', attrs: { type: 'button' } }),
-        fakes: h('button', { class: 'pill fakes', attrs: { type: 'button' } }),
-        status: h('span', { class: 'status' }),
+        note: h('div', { class: 'note' }),
         /** Screen readers hear state changes and the final summary, not every frame. */
         announcer: h('div', {
             class: 'sr-only',
             attrs: { role: 'status', 'aria-live': 'polite' },
         }),
-        toolbar: h('div', { class: 'toolbar' }),
         summary: h('div', { class: 'summary' }),
-        code: h('details', { class: 'code-view' }),
+        code: h('div', { class: 'code-view', attrs: { id: 'code-view' } }),
+        memory: h('span'),
+        outcome: h('div', { class: 'outcome' }),
         cards: h('div', { class: 'cards' }),
+        noMatches: h('div', { class: 'empty' }),
         results: h('section', {
             class: 'results',
             attrs: { role: 'tabpanel', id: 'results-panel', 'aria-labelledby': 'results-tab' },
@@ -113,6 +131,7 @@ export class ResultsApp {
         }),
         search: h('input', {
             class: 'search',
+            title: `Search results (${shortcut('F')})`,
             attrs: {
                 type: 'search',
                 placeholder: 'Search results…',
@@ -151,7 +170,13 @@ export class ResultsApp {
         varList: h('div', { class: 'var-list' }),
     };
 
-    private readonly buttons: Record<'run' | 'restart' | 'clear', HTMLButtonElement>;
+    private readonly switches = {
+        keep: toggle('Keep variables', () => this.action('toggleMode')),
+        rollback: toggle('Rollback', () => this.action('toggleRollback')),
+        fakes: toggle('Fakes', () => this.action('toggleFakes')),
+    };
+
+    private readonly buttons: Record<'run' | 'target' | 'code' | 'clear', HTMLButtonElement>;
 
     constructor(
         private readonly root: HTMLElement,
@@ -160,18 +185,14 @@ export class ResultsApp {
         this.ctx = { post: (message) => this.api.postMessage(message), run: () => this.model.run };
         this.buttons = {
             // One button that switches between Run and Stop, so focus stays put.
-            run: button('▶ Run', () => this.action(this.busy ? 'stop' : 'run'), {
-                class: 'tool primary run',
+            run: button('', () => this.action(this.busy ? 'stop' : 'run'), { class: 'tool run' }),
+            target: button('', () => this.action('chooseTarget'), { class: 'tool target' }),
+            code: button('Show code', () => this.showCode(!!this.el.code.hidden), {
+                class: 'link-button',
             }),
-            restart: button('Reset session', () => this.action('restartSession'), {
-                class: 'tool',
-                title: 'Clear the kept session’s variables (keep-session mode)',
-            }),
-            clear: button('Clear', () => this.action('clear'), {
-                class: 'tool',
-                title: 'Clear this view',
-            }),
+            clear: iconButton('trash', 'Clear results', () => this.action('clear')),
         };
+        this.buttons.code.setAttribute('aria-controls', 'code-view');
         this.layout();
         this.renderContext();
         this.renderRun();
@@ -187,6 +208,7 @@ export class ResultsApp {
             case 'frame': {
                 const card = applyFrame(this.model, message.frame);
                 if (card) this.renderCard(card);
+                if (message.frame.type === 'stale') this.renderOutcome();
                 this.renderStatus();
                 break;
             }
@@ -240,17 +262,12 @@ export class ResultsApp {
     }
 
     private layout(): void {
-        const { el } = this;
-        el.target.addEventListener('click', () => this.action('chooseTarget'));
-        el.mode.addEventListener('click', () => this.action('toggleMode'));
-        el.rollback.addEventListener('click', () => this.action('toggleRollback'));
-        el.fakes.addEventListener('click', () => this.action('toggleFakes'));
+        const { el, buttons, switches } = this;
         el.search.addEventListener('input', () => this.applySearch());
         el.resultsTab.addEventListener('click', () => this.showTab('results'));
         el.variablesTab.addEventListener('click', () => this.showTab('variables'));
         el.varFilter.addEventListener('input', () => this.renderVariableList());
-
-        el.toolbar.append(this.buttons.run, this.buttons.restart, this.buttons.clear);
+        this.shortcuts();
 
         const tablist = h(
             'div',
@@ -276,35 +293,62 @@ export class ResultsApp {
         const header = h(
             'header',
             {},
-            h('div', { class: 'title-row' }, el.title, el.toolbar),
+            // The editor tab shows the name already, so this is for screen readers.
+            h('h1', { class: 'sr-only', text: 'OpenTinker results' }),
             h(
                 'div',
-                { class: 'context-row' },
-                el.environment,
-                el.target,
-                el.mode,
-                el.rollback,
-                el.fakes,
-                el.status,
+                { class: 'run-bar' },
+                h('div', { class: 'start' }, buttons.run, buttons.target),
+                h(
+                    'div',
+                    { class: 'switches', attrs: { role: 'group', 'aria-label': 'Run options' } },
+                    switches.keep.root,
+                    switches.rollback.root,
+                    switches.fakes.root,
+                ),
             ),
             h(
                 'div',
-                { class: 'tabs-row' },
+                { class: 'tab-bar' },
                 tablist,
                 h(
                     'div',
                     { class: 'tools' },
                     el.search,
-                    button('Collapse all', () => this.setAllOpen(false), { class: 'link-button' }),
-                    button('Expand all', () => this.setAllOpen(true), { class: 'link-button' }),
+                    iconButton('collapse', 'Collapse all', () => this.setAllOpen(false)),
+                    iconButton('expand', 'Expand all', () => this.setAllOpen(true)),
+                    buttons.clear,
                 ),
             ),
         );
 
-        el.results.append(el.summary, el.code, el.cards);
+        el.results.append(el.summary, el.code, el.outcome, el.cards, el.noMatches);
         el.variables.append(el.varHead, el.varFilter, el.varList);
-        this.root.replaceChildren(header, el.results, el.variables, el.announcer);
+        this.root.replaceChildren(header, el.note, el.results, el.variables, el.announcer);
         this.showTab('results');
+    }
+
+    private shortcuts(): void {
+        document.addEventListener('keydown', (event) => {
+            if (!commandKey(event) || event.altKey || event.shiftKey) return;
+            if (event.key === 'Enter' && !this.busy && !this.buttons.run.disabled) {
+                event.preventDefault();
+                this.action('run');
+            } else if (event.key.toLowerCase() === 'f') {
+                event.preventDefault();
+                const field = this.el.results.hidden ? this.el.varFilter : this.el.search;
+                field.focus();
+                field.select();
+            }
+        });
+        for (const field of [this.el.search, this.el.varFilter]) {
+            field.addEventListener('keydown', (event) => {
+                if (event.key !== 'Escape' || !field.value) return;
+                event.preventDefault();
+                field.value = '';
+                field.dispatchEvent(new Event('input'));
+            });
+        }
     }
 
     private showTab(tab: 'results' | 'variables'): void {
@@ -320,70 +364,145 @@ export class ResultsApp {
     }
 
     private renderContext(): void {
-        const { el, context } = this;
-        const env = environmentClass(context.environment);
-        el.environment.textContent =
-            env === 'unknown' ? context.environment.toUpperCase() || 'UNKNOWN' : env.toUpperCase();
-        el.environment.className = `pill env ${env}`;
-        el.environment.title = `APP_ENV: ${context.environment}`;
+        const { context, switches } = this;
+        const env = normalizeEnvironment(context.environment);
         document.body.classList.toggle('production', env === 'production');
 
-        el.target.textContent = context.hasTarget ? `${context.targetName} ▾` : 'Choose target ▾';
-        el.target.title = context.targetDetail || 'Choose where code runs';
+        const { target } = this.buttons;
+        target.className = `tool target ${context.hasTarget ? env : 'none'}`;
+        target.replaceChildren(
+            h('span', { class: 'dot', attrs: { 'aria-hidden': 'true' } }),
+            h('span', {
+                class: 'target-name',
+                text: context.hasTarget ? context.targetName : 'Choose target',
+            }),
+            context.hasTarget
+                ? h('span', {
+                      class: 'env',
+                      text: env === 'production' ? 'PRODUCTION' : context.environment || env,
+                  })
+                : '',
+            icon('chevron'),
+        );
+        target.title = [
+            context.targetDetail || 'Choose where code runs',
+            context.hasTarget ? `APP_ENV: ${context.environment}\nClick to change target` : '',
+        ]
+            .filter(Boolean)
+            .join('\n');
 
-        el.mode.textContent = context.sessionMode === 'fresh' ? 'Fresh session' : 'Keep session';
-        el.mode.className = `pill mode ${context.sessionMode}`;
-        el.mode.title =
-            context.sessionMode === 'fresh'
-                ? `Every run starts from a freshly booted app${context.fork ? '' : ' (restarts PHP each run: pcntl is unavailable)'}. Click to keep variables between runs.`
-                : 'Variables and imports carry over between runs. Click to start fresh each run.';
+        switches.keep.input.checked = context.sessionMode === 'keep';
+        switches.keep.root.title =
+            context.sessionMode === 'keep'
+                ? 'On: variables and imports carry over between runs.'
+                : `Off: every run starts from a freshly booted app${context.fork ? '' : ' (this restarts PHP each time, because pcntl is not available)'}.`;
+        switches.rollback.input.checked = context.rollback;
+        switches.rollback.root.title = context.rollback
+            ? 'On: database changes are undone after each run, and you see which rows would have changed. Mail, jobs and files are not undone.'
+            : 'Off: database changes are saved.';
+        switches.fakes.input.checked = context.fake;
+        switches.fakes.root.title = context.fake
+            ? 'On: mail, notifications, jobs and Laravel HTTP calls are held back, and you see what would have been sent.'
+            : 'Off: mail, notifications, jobs and HTTP calls are real.';
 
-        el.rollback.textContent = context.rollback ? 'Rollback on' : 'Rollback off';
-        el.rollback.className = `pill rollback ${context.rollback ? 'on' : 'off'}`;
-        el.rollback.title = context.rollback
-            ? 'Database changes are rolled back after each run. Mail, queues and files are not.'
-            : 'Click to roll back database changes after each run.';
-
-        el.fakes.textContent = context.fake ? 'Fakes on' : 'Fakes off';
-        el.fakes.className = `pill fakes ${context.fake ? 'on' : 'off'}`;
-        el.fakes.title = context.fake
-            ? 'Mail, notifications, jobs and HTTP calls are faked, and each card shows what would have been sent.'
-            : 'Click to fake mail, notifications, jobs and HTTP calls during runs.';
-
-        this.buttons.restart.hidden = context.sessionMode !== 'keep';
+        this.renderNote();
         this.renderButtons();
     }
 
-    private renderButtons(): void {
-        const busy = this.busy;
-        const runButton = this.buttons.run;
-        const run = this.model.run;
-        const scratch = this.context.scratchName;
-        runButton.textContent = busy ? 'Stop' : '▶ Run';
-        runButton.className = busy ? 'tool danger' : 'tool primary run';
-        runButton.disabled = busy ? this.context.state === 'stopping' : !run?.code && !scratch;
-        runButton.title = busy
-            ? 'Stop the current run (Ctrl/Cmd+Alt+C)'
-            : run && !run.scratch
-              ? `Run ${run.label} again`
-              : `Run ${scratch || run?.label || 'the scratch file'} (Ctrl/Cmd+Enter)`;
-        this.buttons.clear.disabled = busy;
-        this.buttons.restart.disabled = busy;
+    private renderNote(): void {
+        const { note } = this.context;
+        const id = note ? `${note.id}:${note.text}` : '';
+        this.el.note.hidden = !note;
+        // Left alone while it is the same, so its buttons keep their focus.
+        if (!note || id === this.noteId) {
+            this.noteId = id;
+            return;
+        }
+        this.noteId = id;
+        const answer = (accept: boolean) => () =>
+            this.api.postMessage({ kind: 'note', id: note.id, accept });
+        this.el.note.replaceChildren(
+            h('span', { text: note.text }),
+            button(note.action, answer(true)),
+            iconButton('close', 'Dismiss', answer(false)),
+        );
+        this.announce(note.text);
     }
 
+    private renderButtons(): void {
+        const { busy } = this;
+        const run = this.model.run;
+        const scratch = this.context.scratchName;
+        const { run: runButton, clear } = this.buttons;
+        const label = busy ? 'Stop' : 'Run';
+        if (runButton.textContent !== label)
+            runButton.replaceChildren(icon(busy ? 'stop' : 'play'), label);
+        runButton.className = busy ? 'tool run' : 'tool run primary';
+        runButton.disabled = busy ? this.context.state === 'stopping' : !run?.code && !scratch;
+        runButton.title = busy
+            ? 'Stop the current run'
+            : `${run && !run.scratch ? `Run ${run.label} again` : `Run ${scratch || run?.label || 'the scratch file'}`} (${shortcut('Enter')})`;
+        clear.disabled = busy || !run;
+    }
+
+    /** The line above the cards: what is happening, or how the run went. */
     private renderStatus(): void {
-        const { state } = this.context;
+        const { model, context, el } = this;
+        const { state, phase } = context;
+        const pending = state === 'starting';
+        const { result, run } = model;
+        let mark: Node = h('span', { class: 'spinner', attrs: { 'aria-hidden': 'true' } });
+        let tone = 'busy';
         let text = '';
-        let announcement = '';
-        if (state === 'starting') text = announcement = 'Starting…';
-        else if (state === 'stopping') text = announcement = 'Stopping…';
-        else if (state === 'running' || this.model.running) {
-            announcement = 'Running…';
+        let details = run ? [run.label] : [];
+
+        if (pending) {
+            details = context.pending ? [context.pending] : [];
+            text =
+                phase === 'confirming'
+                    ? 'Waiting for you to confirm'
+                    : phase === 'reloading'
+                      ? 'Your code changed, reloading the app…'
+                      : 'Starting…';
+            if (phase === 'confirming') mark = icon('pause');
+            this.announce(text);
+        } else if (state === 'stopping') {
+            text = 'Stopping…';
+            this.announce(text);
+        } else if (state === 'running' || model.running) {
             const last = this.lastVisibleCard();
-            text = last ? `Running line ${sourceLine(this.model.run, last.line)}…` : 'Running…';
-        } else if (this.model.stored) text = 'From history';
-        this.el.status.textContent = text;
-        if (announcement) this.announce(announcement);
+            text = last ? `Running line ${sourceLine(run, last.line)}…` : 'Running…';
+            this.announce('Running…');
+        } else if (result && run) {
+            tone = result.ok ? 'ok' : result.stopped ? 'stopped' : 'failed';
+            mark = icon(
+                result.stopped
+                    ? 'stop'
+                    : result.ended === 'exit' || result.ended === 'dd'
+                      ? 'ended'
+                      : result.ok
+                        ? 'check'
+                        : 'error',
+            );
+            text = statusText(result);
+            details = [run.label, ...detailTexts(model)];
+            if (model.stored) details.push(`from history, ${new Date(run.at).toLocaleString()}`);
+        } else if (run) {
+            tone = 'stored';
+            mark = icon('history');
+            text = 'From history';
+            details = [run.label, new Date(run.at).toLocaleString()];
+        }
+
+        this.root.classList.toggle('pending', pending);
+        el.summary.hidden = !text;
+        el.summary.className = `summary ${tone}`;
+        el.summary.replaceChildren(
+            mark,
+            h('span', { class: 'summary-status', text }),
+            h('span', { class: 'summary-details', text: details.join(' · ') }),
+            run && !pending ? this.buttons.code : '',
+        );
         this.renderButtons();
     }
 
@@ -404,55 +523,77 @@ export class ResultsApp {
     private renderRun(): void {
         const { el, model } = this;
         const run = model.run;
-        el.title.textContent = run?.label || 'OpenTinker';
-        el.title.title = run?.target ?? '';
-        this.renderSummary();
-
-        el.code.hidden = !run;
-        el.code.open = false;
+        el.code.replaceChildren();
         if (run) {
-            el.code.replaceChildren(
-                h('summary', { text: 'Executed code' }),
-                run.imports.length
-                    ? h(
-                          'div',
-                          { class: 'imports' },
+            el.code.append(
+                ...(run.imports.length
+                    ? [
                           h('div', { class: 'muted', text: 'Imports applied from the file:' }),
                           h('pre', { text: run.imports.join('\n') }),
-                      )
-                    : null,
-                h('pre', { class: 'code', text: run.code }),
-                h('div', {
-                    class: 'code-meta muted',
-                    text: `${run.target} · ${run.sessionMode === 'fresh' ? 'fresh session' : 'kept session'}${run.rollback ? ' · rollback' : ''}${run.fake ? ' · fakes' : ''} · ${new Date(run.at).toLocaleString()}`,
-                }),
-                copyMenu(this.ctx, [{ label: 'Code', value: () => run.code }]),
+                      ]
+                    : []),
+                h('pre', { text: run.code.trim() }),
+                h(
+                    'div',
+                    { class: 'code-meta muted' },
+                    h('span', {
+                        text: [
+                            run.target,
+                            run.sessionMode === 'fresh' ? 'fresh session' : 'kept session',
+                            run.rollback ? 'rollback' : '',
+                            run.fake ? 'fakes' : '',
+                        ]
+                            .filter(Boolean)
+                            .join(' · '),
+                    }),
+                ),
+                copyMenu(this.ctx, [{ label: 'the code', value: () => run.code }]),
             );
         }
+        this.renderMemory();
+        this.showCode(false);
 
         this.views.clear();
         this.lastStmt = -1;
         this.placeholder = undefined;
         el.cards.replaceChildren();
         for (const card of orderedCards(model)) this.renderCard(card);
+        this.renderOutcome();
         this.renderPlaceholder();
         this.renderStatus();
+        this.applySearch();
+    }
+
+    /** Rarely what you look for, so it is with the code rather than in the summary. */
+    private renderMemory(): void {
+        const memory = this.model.result?.memory;
+        this.el.memory.textContent = memory ? `${(memory / 1048576).toFixed(1)} MB memory` : '';
+        this.el.code.querySelector('.code-meta')?.append(this.el.memory);
+    }
+
+    private showCode(open: boolean): void {
+        this.el.code.hidden = !open;
+        this.buttons.code.textContent = open ? 'Hide code' : 'Show code';
+        this.buttons.code.setAttribute('aria-expanded', String(open));
     }
 
     /** Updates cards in place when a run ends, so open cards, chosen views and focus survive. */
     private finishRun(): void {
         for (const card of this.model.cards.values()) this.renderCard(card);
-        this.renderSummary();
+        this.renderMemory();
+        this.renderOutcome();
         this.renderPlaceholder();
         this.renderStatus();
+        this.applySearch();
         this.announce(summaryText(this.model));
     }
 
-    private renderSummary(): void {
-        const { el, model } = this;
-        el.summary.textContent = summaryText(model);
-        el.summary.className = `summary ${model.result ? (model.result.ok ? 'ok' : 'failed') : ''}`;
-        el.summary.hidden = !model.result;
+    private renderOutcome(): void {
+        const items = outcomes(this.model);
+        this.el.outcome.hidden = items.length === 0;
+        this.el.outcome.replaceChildren(
+            ...items.map((item) => outcomeView(item, (action) => this.action(action))),
+        );
     }
 
     /** The welcome before any run, or a note when a run has nothing to show. */
@@ -462,19 +603,29 @@ export class ResultsApp {
             this.renderWelcome();
             return;
         }
-        if (orderedCards(model).some((card) => !isHidden(card))) {
-            this.removePlaceholder();
-            return;
-        }
         this.removePlaceholder();
-        this.placeholder = h('div', {
-            class: 'empty',
-            text: model.running
-                ? 'Running…'
-                : model.stored && !model.result
-                  ? 'Output was not kept for this run. Enable opentinker.history.persistResults to keep it.'
-                  : 'Finished with no output. End a line with an expression, or use dump(), to see values.',
-        });
+        if (model.running || orderedCards(model).some((card) => !isHidden(card))) return;
+        const lost = model.stored && !model.result;
+        this.placeholder = h(
+            'div',
+            { class: 'empty' },
+            h('p', {
+                text: lost
+                    ? 'The output of this run was not kept.'
+                    : 'Finished with no output. End a line with an expression, or use dump(), to see values.',
+            }),
+            lost
+                ? h('p', {
+                      class: 'small',
+                      text: 'To keep output after the window closes, turn on opentinker.history.persistResults.',
+                  })
+                : null,
+            lost
+                ? button([icon('play'), 'Run it again'], () => this.action('rerun'), {
+                      class: 'tool',
+                  })
+                : null,
+        );
         this.el.cards.append(this.placeholder);
     }
 
@@ -484,46 +635,40 @@ export class ResultsApp {
     }
 
     private renderWelcome(): void {
+        const { scratchName, hasTarget } = this.context;
+        const key = (keys: string, text: string): HTMLElement =>
+            h('div', { class: 'hint' }, h('dt', {}, h('kbd', { text: keys })), h('dd', { text }));
         this.placeholder = h(
             'div',
             { class: 'welcome' },
             h('h2', { text: 'Tinker with your app' }),
             h('p', {
-                text: 'Write PHP in a scratch file and run it against your app. Each line gets its own result card.',
+                class: 'muted',
+                text: 'Write PHP in a scratch file and run it against your app. Every line gets its own result here.',
             }),
-            h(
-                'ul',
-                {},
-                h('li', {}, h('kbd', { text: 'Ctrl/Cmd+Enter' }), ' runs a scratch file'),
-                h(
-                    'li',
-                    {},
-                    h('kbd', { text: 'Ctrl/Cmd+Shift+Enter' }),
-                    ' runs the selection or current line in any PHP file',
-                ),
-                h(
-                    'li',
-                    {},
-                    h('code', { text: '//?' }),
-                    ' at the end of a line shows its value inline',
-                ),
-            ),
             h(
                 'div',
                 { class: 'welcome-actions' },
-                this.context.scratchName
-                    ? button(`▶ Run ${this.context.scratchName}`, () => this.action('run'), {
-                          class: 'tool primary run big',
+                scratchName
+                    ? button([icon('play'), `Run ${scratchName}`], () => this.action('run'), {
+                          class: 'tool primary',
                       })
                     : null,
                 button('New scratch file', () => this.action('newScratch'), {
-                    class: this.context.scratchName ? 'tool' : 'tool primary',
+                    class: scratchName ? 'tool' : 'tool primary',
                 }),
-                button(
-                    this.context.hasTarget ? 'Change target' : 'Choose target',
-                    () => this.action('chooseTarget'),
-                    { class: 'tool' },
-                ),
+                hasTarget
+                    ? null
+                    : button('Choose target', () => this.action('chooseTarget'), {
+                          class: 'tool',
+                      }),
+            ),
+            h(
+                'dl',
+                { class: 'hints' },
+                key(shortcut('Enter'), 'Run the scratch file'),
+                key(shortcut('Enter', true), 'Run the selection, in any PHP file'),
+                key('//?', 'At the end of a line, shows its value next to it'),
             ),
         );
         this.el.cards.replaceChildren(this.placeholder);
@@ -559,6 +704,29 @@ export class ResultsApp {
                 : 'Not in the previous run';
 
         const meta: Array<Node | string> = [];
+        if (card.sideEffects.length)
+            meta.push(
+                h('span', { class: 'badge faked', text: `${card.sideEffects.length} faked` }),
+            );
+        if (card.changes.length)
+            meta.push(
+                h('span', {
+                    class: 'rows',
+                    text: card.changes.map(changeText).join('; '),
+                    title: `${card.changes.map(changeText).join('\n')}\n(rolled back)`,
+                }),
+            );
+        if (card.sql?.repeated.length)
+            meta.push(
+                h('span', {
+                    class: 'badge warn',
+                    text: 'N+1?',
+                    title: 'The same query ran many times. See SQL below.',
+                }),
+            );
+        else if (card.sql?.total)
+            // The SQL section says this too, so it shows only while the card is closed.
+            meta.push(h('span', { class: 'when-closed', text: `${card.sql.total} SQL` }));
         if (card.exit) meta.push(h('span', { class: 'exit', text: card.exit }));
         if (card.ms !== undefined) meta.push(h('span', { text: formatMs(card.ms) }));
         view.meta.replaceChildren(...meta);
@@ -579,7 +747,7 @@ export class ResultsApp {
                         { class: 'output-block' },
                         pre,
                         copyMenu(this.ctx, [
-                            { label: 'Output', value: () => pre.textContent ?? '' },
+                            { label: 'the output', value: () => pre.textContent ?? '' },
                         ]),
                     ),
                 );
@@ -601,15 +769,6 @@ export class ResultsApp {
             const effects = sideEffectsView(card.sideEffects);
             view.effects.replaceChildren(...(effects ? [effects] : []));
         }
-        if (card.sql?.repeated.length)
-            view.meta.prepend(h('span', { class: 'badge warn', text: 'N+1?' }));
-        else if ((card.sql?.total ?? 0) > 0)
-            view.meta.prepend(h('span', { class: 'muted', text: `${card.sql?.total} SQL` }));
-        if (card.sideEffects.length)
-            view.meta.prepend(
-                h('span', { class: 'badge faked', text: `${card.sideEffects.length} faked` }),
-            );
-
         this.updateVisibility(view, card);
     }
 
@@ -666,14 +825,37 @@ export class ResultsApp {
 
     private renderVariables(): void {
         const keep = this.context.sessionMode === 'keep';
+        const count = this.scope?.vars.length ?? 0;
+        this.el.variablesTab.replaceChildren(
+            'Variables',
+            count ? h('span', { class: 'count', text: String(count) }) : '',
+        );
+        this.el.varFilter.hidden = count < FILTER_FROM;
         this.el.varHead.replaceChildren(
-            h('span', {
-                text: keep ? 'Variables in the kept session' : 'Variables the last run left behind',
-            }),
-            this.scope?.truncated ? h('span', { class: 'badge warn', text: 'truncated' }) : null,
+            h(
+                'span',
+                {},
+                keep
+                    ? 'Kept for the next run'
+                    : 'Left behind by the last run. The next run starts without them.',
+                this.scope?.truncated ? ' ' : '',
+                this.scope?.truncated
+                    ? h('span', { class: 'badge warn', text: 'some left out' })
+                    : '',
+            ),
             keep
-                ? button('Refresh', () => this.action('refreshScope'), { class: 'link-button' })
-                : null,
+                ? h(
+                      'span',
+                      { class: 'actions' },
+                      button('Refresh', () => this.action('refreshScope')),
+                      button('Clear variables', () => this.action('clearVariables'), {
+                          title: 'Start the next run without them. The app stays booted.',
+                      }),
+                      button('Restart session', () => this.action('restartSession'), {
+                          title: 'Boot the app again. This clears the variables too.',
+                      }),
+                  )
+                : '',
         );
         this.renderVariableList();
     }
@@ -683,7 +865,11 @@ export class ResultsApp {
         const term = this.el.varFilter.value.trim().toLowerCase().replace(/^\$/, '');
         const list = this.el.varList;
         list.replaceChildren();
-        for (const variable of vars.filter((item) => item.name.toLowerCase().includes(term))) {
+        const shown = this.el.varFilter.hidden
+            ? vars
+            : vars.filter((item) => item.name.toLowerCase().includes(term));
+        for (const variable of shown) {
+            const type = shortClass(variable.type ?? '');
             const item = h(
                 'details',
                 { class: 'var' },
@@ -691,7 +877,10 @@ export class ResultsApp {
                     'summary',
                     {},
                     h('code', { class: 'var-name', text: `$${variable.name}` }),
-                    variable.type ? h('span', { class: 'var-type', text: variable.type }) : null,
+                    // "Collection(3)" already says what it is.
+                    type && !variable.short?.startsWith(type)
+                        ? h('span', { class: 'var-type', text: type, title: variable.type })
+                        : null,
                     variable.short ? h('span', { class: 'var-short', text: variable.short }) : null,
                 ),
             );
@@ -707,6 +896,8 @@ export class ResultsApp {
                     text: this.scopeNote || 'Run some code to see the variables it leaves behind.',
                 }),
             );
+        else if (!shown.length)
+            list.append(h('div', { class: 'empty', text: `No variable matches “${term}”.` }));
     }
 
     private searchTerm(): string {
@@ -719,10 +910,15 @@ export class ResultsApp {
 
     private applySearch(): void {
         const term = this.searchTerm();
+        let shown = false;
         for (const [stmt, view] of this.views) {
             const card = this.model.cards.get(stmt);
-            if (card) this.updateVisibility(view, card, term);
+            if (!card) continue;
+            this.updateVisibility(view, card, term);
+            shown ||= !view.root.hidden;
         }
+        this.el.noMatches.hidden = !term || shown || !this.views.size;
+        this.el.noMatches.textContent = `Nothing matches “${this.el.search.value.trim()}”.`;
     }
 
     private setAllOpen(open: boolean): void {

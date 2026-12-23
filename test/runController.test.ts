@@ -3,6 +3,8 @@ import {
     FakesUnavailableError,
     NoTargetError,
     RunController,
+    type ProductionCheck,
+    type ProductionChoice,
     type RunHost,
     type RunSettings,
 } from '../src/run/runController';
@@ -21,12 +23,12 @@ const target: Target = {
 function setup(
     options: FakeOptions & {
         settings?: Partial<RunSettings>;
-        confirm?: boolean;
+        confirm?: ProductionChoice | null;
         target?: Target | null;
     } = {},
 ) {
     const fake = fakeTransport(options);
-    const prompts: string[][] = [];
+    const prompts: ProductionCheck[] = [];
     const signatures = new Map<string, Record<string, string>>();
     const host: RunHost = {
         workspacePath: '/ws',
@@ -41,9 +43,9 @@ function setup(
         }),
         createTransport: async () => fake.transport,
         validateTarget: async () => undefined,
-        confirmProduction: async (_target, _env, writes) => {
-            prompts.push(writes);
-            return options.confirm ?? true;
+        confirmProduction: async (check) => {
+            prompts.push(check);
+            return options.confirm === null ? undefined : (options.confirm ?? 'run');
         },
         targetFor: () => (options.target === null ? undefined : (options.target ?? target)),
         previousSignatures: (key) => signatures.get(key),
@@ -99,10 +101,10 @@ describe('RunController', () => {
     });
 
     it('asks before running writes on production and cancels on no', async () => {
-        const { controller, prompts, fake } = setup({ env: 'production', confirm: false });
+        const { controller, prompts, fake } = setup({ env: 'production', confirm: null });
         const result = await controller.run(request('User::first()->delete();'));
         expect(result).toBeUndefined();
-        expect(prompts[0]).toContain('delete records');
+        expect(prompts[0]?.writes).toContain('delete records');
         expect(fake.workers[0]?.requests.some((item) => item.type === 'exec')).toBe(false);
         expect(controller.state).toBe('idle');
         controller.dispose();
@@ -112,6 +114,38 @@ describe('RunController', () => {
         const { controller, prompts } = setup({ env: 'production' });
         expect((await controller.run(request('User::count();')))?.result.ok).toBe(true);
         expect(prompts).toHaveLength(0);
+        controller.dispose();
+    });
+
+    it('names calls it cannot see into before running them on production', async () => {
+        const { controller, prompts } = setup({ env: 'production' });
+        await controller.run(request('app(BillingService::class)->chargeAll();'));
+        expect(prompts[0]).toMatchObject({
+            writes: [],
+            opaque: ['BillingService::chargeAll()'],
+            rollback: false,
+            canRollBack: true,
+        });
+        controller.dispose();
+    });
+
+    it('can turn rollback on for one production run', async () => {
+        const { controller, fake } = setup({ env: 'production', confirm: 'rollback' });
+        const finished = await controller.run(request('User::first()->delete();'));
+        const sent = fake.workers[0]?.requests.find((item) => item.type === 'exec');
+        expect(sent?.rollback).toBe(true);
+        expect(finished?.record.rollback).toBe(true);
+        expect(finished?.record.rolledBack).toBe(true);
+        controller.dispose();
+    });
+
+    it('lets one run differ from the rollback and fakes switches', async () => {
+        const { controller, fake } = setup({ settings: { rollback: true, fake: true } });
+        await controller.run({ ...request('1;'), rollback: false, fake: false });
+        expect(fake.workers[0]?.requests.find((item) => item.type === 'exec')).toMatchObject({
+            rollback: false,
+            fake: false,
+        });
         controller.dispose();
     });
 
@@ -196,6 +230,80 @@ describe('RunController', () => {
         await expect(controller.run(request('2;'))).rejects.toThrow('already in progress');
         controller.stop();
         await first;
+        controller.dispose();
+    });
+});
+
+describe('code that changed since the app booted', () => {
+    const execs = (workers: Array<{ requests: Array<Record<string, unknown>> }>): number[] =>
+        workers.map((worker) => worker.requests.filter((item) => item.type === 'exec').length);
+
+    it('boots the app again before a fresh run, and says which files changed', async () => {
+        const { controller, fake } = setup({ changed: [['/app/app/Models/User.php']] });
+        const phases: Array<string | undefined> = [];
+        controller.onDidChangeState.event(() => phases.push(controller.phase));
+        const finished = await controller.run(request('1;'));
+        // The old process runs nothing: the code goes to the one with the new files.
+        expect(execs(fake.workers)).toEqual([0, 1]);
+        expect(finished?.record.reloaded).toEqual(['/app/app/Models/User.php']);
+        expect(phases).toContain('reloading');
+        controller.dispose();
+    });
+
+    it('keeps the worker when nothing changed', async () => {
+        const { controller, fake } = setup();
+        await controller.run(request('1;'));
+        const again = await controller.run(request('1;'));
+        expect(execs(fake.workers)).toEqual([2]);
+        expect(again?.record.reloaded).toBeUndefined();
+        controller.dispose();
+    });
+
+    it('gives up when files change on every boot, and still runs', async () => {
+        const changed = Array.from({ length: 20 }, () => ['/app/bootstrap/cache/log.php']);
+        const { controller, fake } = setup({ changed });
+        const finished = await controller.run(request('1;'));
+        expect(finished?.result.ok).toBe(true);
+        expect(fake.workers.length).toBeLessThan(6);
+        controller.dispose();
+    });
+
+    it('warns instead of losing the variables of a kept session', async () => {
+        const changed: string[][] = [];
+        const { controller, fake } = setup({
+            settings: { sessionMode: 'keep' },
+            changed,
+            stale: ['/app/app/Models/User.php'],
+        });
+        await controller.run(request('$a = 1;'));
+        changed.push(['/app/app/Models/User.php']);
+        const second = await controller.run(request('$a;'));
+        expect(fake.workers).toHaveLength(1);
+        expect(second?.record.reloaded).toBeUndefined();
+        expect(second?.frames.some((frame) => frame.type === 'stale')).toBe(true);
+        controller.dispose();
+    });
+
+    it('checks the environment again after a reload', async () => {
+        const options = { env: 'local', changed: [['/app/.env']], confirm: null };
+        const { controller, fake, prompts } = setup(options);
+        controller.onDidChangeState.event(() => {
+            // The edited .env says production from the next boot on.
+            if (controller.phase === 'reloading') options.env = 'production';
+        });
+        expect(await controller.run(request('User::truncate();'))).toBeUndefined();
+        expect(prompts[0]?.environment).toBe('production');
+        expect(execs(fake.workers)).toEqual([0, 0]);
+        controller.dispose();
+    });
+
+    it('starts a new worker when the old one no longer answers', async () => {
+        const { controller, fake } = setup();
+        await controller.run(request('1;'));
+        fake.workers[0]?.kill();
+        const finished = await controller.run(request('2;'));
+        expect(finished?.result.ok).toBe(true);
+        expect(fake.workers).toHaveLength(2);
         controller.dispose();
     });
 });

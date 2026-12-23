@@ -1,4 +1,4 @@
-# Worker protocol (version 2)
+# Worker protocol (version 3)
 
 OpenTinker talks to its PHP worker over newline-delimited JSON on stdin/stdout. Every
 frame is one JSON object on one line, UTF-8. The worker starts every frame on a fresh line,
@@ -60,6 +60,13 @@ extension ──stdin/stdout──▶ worker (boots the app once, stays pristine
 - If a child dies without finishing (a fatal error, `exit()` in app code, a kill), the
   worker reports it from the child's error log. The first logged fatal is used, because
   later ones come from shutdown handlers.
+- PHP cannot load a class twice, so files read while booting stay as they were. The worker
+  remembers them (project files, `vendor/composer`, the environment file, and which files
+  exist in `config`, `bootstrap/cache`, `app/Listeners` and `app/Console/Commands`; other
+  packages are left out). Before each fresh run the extension asks for `changes` and starts
+  a new worker if there are any. A file whose timestamp changed but whose contents did not
+  does not count. A kept session is never restarted on its own, because that would clear
+  its variables: the run starts with a `stale` frame that names the changed files.
 - Without `pcntl` (native Windows PHP) runs happen in the worker process. The extension
   restarts the worker before each fresh run instead.
 - Database and Redis connections are closed before forking so parent and child never
@@ -87,6 +94,7 @@ over SSH, both through a private temporary file.
 | `reset`      | `id`                                                           | Clears the kept session (`ok: false` without fork) |
 | `scope`      | `id`                                                           | Variables in the kept session                      |
 | `imports`    | `id`, `source`, `line`                                         | Top-level `use` statements visible at `line`       |
+| `changes`    | `id`, `before?`                                                | Which files loaded at boot have changed since      |
 | `modelHints` | `id`                                                           | IDE stub describing each model's columns           |
 | `log`        | `id`                                                           | Last 200 lines of the newest `storage/logs` file   |
 | `ping`       | `id`                                                           | Liveness; the reply repeats the handshake          |
@@ -99,24 +107,26 @@ mail, notifications, jobs and Laravel HTTP client calls inside the process (see 
 
 ## Frames (worker → extension)
 
-| Frame         | Fields                                                                                                                           | Notes                                         |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
-| `ready`       | `protocol`, `php`, `framework`, `laravel`, `psysh`, `env`, `basePath`, `pid`, `capabilities`, `nonce`                            | Handshake after boot                          |
-| `output`      | `id`, `text`, `stmt`, `line`                                                                                                     | `echo`, PHP warnings, PsySH text, notices     |
-| `dump`        | `id`, `html`, `short`, `stmt`, `line`, views                                                                                     | Each `dump()` argument                        |
-| `value`       | `id`, `html`, `short`, `stmt`, `line`, views                                                                                     | A statement's returned value                  |
-| `inline`      | `id`, `stmt`, `line`, `text`, `html`                                                                                             | Value requested by a trailing `//?`           |
-| `error`       | `id`, `stmt`, `line`, `errorClass`, `message`, `scratchLine`, `file`, `errorLine`, `frames[]`, `ms`                              | A statement failed; the run stops             |
-| `statement`   | `id`, `stmt`, `line`, `endLine`, `ok`, `ms`, `memory`, `short?`, `exit?`, `import?`, `queries[]`, `sql`, `sideEffects[]?`        | Finalises one card                            |
-| `scope`       | `id`, `vars[]`, `truncated?`                                                                                                     | Sent before `result` with the run's variables |
-| `result`      | `id`, `ok`, `failed`, `statements`, `ms`, `memory`, `rolledBack?`, `faked?`, `notices[]?`, `ended?`, `stopped?`, `sessionReset?` | Last frame of a run                           |
-| `pong`        | `id` + the handshake fields                                                                                                      | Reply to `ping`                               |
-| `reset`       | `id`, `ok`                                                                                                                       | Reply to `reset`                              |
-| `imports`     | `id`, `statements[]`                                                                                                             | Reply to `imports`                            |
-| `modelHints`  | `id`, `php`, `count`, `skipped[]`                                                                                                | Reply to `modelHints`                         |
-| `log`         | `id`, `path`, `lines`                                                                                                            | Reply to `log`                                |
-| `unsupported` | `id`, `request`                                                                                                                  | Unknown request type                          |
-| `fatal`       | `message`                                                                                                                        | The worker could not boot                     |
+| Frame         | Fields                                                                                                                                                             | Notes                                                 |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
+| `ready`       | `protocol`, `php`, `framework`, `laravel`, `psysh`, `env`, `basePath`, `pid`, `capabilities`, `nonce`                                                              | Handshake after boot                                  |
+| `output`      | `id`, `text`, `stmt`, `line`                                                                                                                                       | `echo`, PHP warnings, PsySH text, notices             |
+| `dump`        | `id`, `html`, `short`, `stmt`, `line`, views                                                                                                                       | Each `dump()` argument                                |
+| `value`       | `id`, `html`, `short`, `stmt`, `line`, views                                                                                                                       | A statement's returned value                          |
+| `inline`      | `id`, `stmt`, `line`, `text`, `html`                                                                                                                               | Value requested by a trailing `//?`                   |
+| `error`       | `id`, `stmt`, `line`, `errorClass`, `message`, `scratchLine`, `file`, `errorLine`, `frames[]`, `ms`                                                                | A statement failed; the run stops                     |
+| `statement`   | `id`, `stmt`, `line`, `endLine`, `ok`, `ms`, `memory`, `short?`, `exit?`, `import?`, `queries[]`, `sql`, `sideEffects[]?`, `changes[]?`, `uncountedWrites?`        | Finalises one card                                    |
+| `stale`       | `id`, `files[]`                                                                                                                                                    | Sent first in a kept-session run that uses older code |
+| `scope`       | `id`, `vars[]`, `truncated?`                                                                                                                                       | Sent before `result` with the run's variables         |
+| `result`      | `id`, `ok`, `failed`, `statements`, `ms`, `memory`, `rolledBack?`, `faked?`, `notices[]?`, `changes[]?`, `uncountedWrites?`, `ended?`, `stopped?`, `sessionReset?` | Last frame of a run                                   |
+| `pong`        | `id` + the handshake fields                                                                                                                                        | Reply to `ping`                                       |
+| `reset`       | `id`, `ok`                                                                                                                                                         | Reply to `reset`                                      |
+| `imports`     | `id`, `statements[]`                                                                                                                                               | Reply to `imports`                                    |
+| `changes`     | `id`, `files[]`, `hashes?`                                                                                                                                         | Reply to `changes`                                    |
+| `modelHints`  | `id`, `php`, `count`, `skipped[]`                                                                                                                                  | Reply to `modelHints`                                 |
+| `log`         | `id`, `path`, `lines`                                                                                                                                              | Reply to `log`                                        |
+| `unsupported` | `id`, `request`                                                                                                                                                    | Unknown request type                                  |
+| `fatal`       | `message`                                                                                                                                                          | The worker could not boot                             |
 
 `capabilities` is `{ fork, parser, database, fakes }`. `framework` is `laravel`,
 `composer` or `custom`. `short` is a one-line summary used for inline editor results and
@@ -126,6 +136,11 @@ run comparison.
 worker sends one `[opentinker] Output truncated…` line and drops the rest of the run's
 output. Empty writes (`echo ''`) send no frame. Messages from the worker itself start with
 `[opentinker]` and are never capped.
+
+`changes` replies with up to 20 paths. `hashes` holds the contents (as hashes) of files
+written so recently that their timestamp cannot settle whether they changed before or after
+they were loaded. The extension passes them to the next worker as `before`, so one edit
+never causes two restarts.
 
 `notices[]` on `result` repeats, as plain sentences without the `[opentinker]` prefix, the
 rollback messages the run already sent as `output` frames (a connection that could not be
@@ -203,6 +218,14 @@ more times, a likely N+1.
   commit, or after the run rolled the rollback transaction back itself, the next statement
   on that connection gets a new transaction. Code that bypasses Laravel's connections (its
   own `PDO`, another library) is not covered and not noticed.
+- A rollback run counts the rows it changes, per statement and for the whole run:
+  `changes[]` lists `{ table, connection?, inserted?, updated?, deleted? }`, with
+  `connection` only when more than one was used. While the run lasts, Laravel's
+  connections create a `PDOStatement` subclass that reports row counts. Rows undone by the
+  run itself (a savepoint it rolled back) are taken off again. `uncountedWrites` is the
+  number of write statements whose rows could not be counted, such as `DB::unprepared()`
+  and upserts; they are never estimated. Rows changed inside the database by triggers and
+  cascading deletes are not seen. Runs without rollback are not counted.
 - Rollback only undoes database changes. With `rollback: true` and without `fake`, the
   worker counts queued jobs (other than on a `database`, `sync` or `null` queue), sent
   mail, sent notifications and Laravel HTTP client requests and reports them in a notice.

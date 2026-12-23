@@ -77,9 +77,9 @@ function setup(
             return options.transport ? options.transport(fake.transport) : fake.transport;
         },
         validateTarget: async () => undefined,
-        confirmProduction: async (_target, _env, writes) => {
+        confirmProduction: async ({ writes }) => {
             prompts.push(writes);
-            return true;
+            return 'run';
         },
         targetFor: () => options.target ?? local,
         previousSignatures: () => undefined,
@@ -132,6 +132,7 @@ describe('production guard', () => {
         const code = '(function () { return $method->invoke(null); })();';
         expect(productionPrompt(code, 'writes', ['call purgeAll() in your application'])).toEqual({
             writes: ['call purgeAll() in your application'],
+            opaque: [],
         });
         expect(productionPrompt(code, 'never', ['call x'])).toBeUndefined();
     });
@@ -222,7 +223,7 @@ describe('session', () => {
         const { transport, workers } = fakeTransport({ env: 'production' });
         const session = new TinkerSession(transport, events);
         await session.ensureStarted();
-        workers[0]?.send({ type: 'ready', protocol: 2, env: 'local', capabilities: {} });
+        workers[0]?.send({ type: 'ready', protocol: 3, env: 'local', capabilities: {} });
         await tick();
         expect(session.readyInfo?.env).toBe('production');
         expect(session.capabilities.fork).toBe(true);

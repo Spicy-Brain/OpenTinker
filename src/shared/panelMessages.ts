@@ -19,7 +19,17 @@ export interface RunView {
     sessionMode: 'fresh' | 'keep';
     rollback: boolean;
     fake: boolean;
+    /** Files that had changed since the app booted, so it was booted again first. */
+    reloaded: string[];
     at: number;
+}
+
+/** A question or a notice at the top of the panel, answered with a `note` message. */
+export interface PanelNote {
+    id: 'target' | 'gitignore';
+    text: string;
+    /** Label of the button that accepts it. */
+    action: string;
 }
 
 /** Header state: where code runs and how. */
@@ -32,11 +42,16 @@ export interface PanelContext {
     /** Mail, notifications, jobs and HTTP calls are faked. */
     fake: boolean;
     state: 'idle' | 'starting' | 'running' | 'stopping';
+    /** What a starting run is waiting for. */
+    phase?: 'booting' | 'reloading' | 'confirming';
+    /** Label of the run that was asked for but has not begun. */
+    pending?: string;
     /** False when the runtime cannot fork, so fresh runs restart the worker. */
     fork: boolean;
     hasTarget: boolean;
     /** The scratch file the panel's Run button runs; empty when there is none yet. */
     scratchName: string;
+    note?: PanelNote;
 }
 
 export type HostMessage =
@@ -56,7 +71,12 @@ export type HostMessage =
 export type PanelAction =
     | 'run'
     | 'stop'
+    /** Run the shown code again, exactly as it was. */
+    | 'rerun'
+    /** The same, but keep the database changes this time. */
+    | 'runAndKeep'
     | 'restartSession'
+    | 'clearVariables'
     | 'clear'
     | 'toggleMode'
     | 'toggleRollback'
@@ -68,6 +88,7 @@ export type PanelAction =
 export type PanelMessage =
     | { kind: 'ready' }
     | { kind: 'action'; action: PanelAction }
+    | { kind: 'note'; id: PanelNote['id']; accept: boolean }
     | { kind: 'openLine'; line: number }
     | { kind: 'openFile'; file: string; line: number | null }
     | { kind: 'copy'; text: string }
@@ -76,7 +97,10 @@ export type PanelMessage =
 const ACTIONS: PanelAction[] = [
     'run',
     'stop',
+    'rerun',
+    'runAndKeep',
     'restartSession',
+    'clearVariables',
     'clear',
     'toggleMode',
     'toggleRollback',
@@ -95,6 +119,11 @@ export function isPanelMessage(value: unknown): value is PanelMessage {
             return true;
         case 'action':
             return ACTIONS.includes(message.action as PanelAction);
+        case 'note':
+            return (
+                (message.id === 'target' || message.id === 'gitignore') &&
+                typeof message.accept === 'boolean'
+            );
         case 'openLine':
             return Number.isInteger(message.line) && (message.line as number) > 0;
         case 'openFile':

@@ -253,12 +253,14 @@ final class Forker
             // Record fatals where the parent can read them if this process dies.
             \ini_set('log_errors', '1');
             \ini_set('error_log', $errorLog);
+            $report = self::reporter($childEnd);
 
             try {
                 ($this->prepareChild)();
+                FatalReport::to($report);
                 $body($childEnd);
             } catch (\Throwable $throwable) {
-                self::reporter($childEnd)('crash ' . \str_replace("\n", ' ', $throwable->getMessage()));
+                $report('crash ' . \str_replace("\n", ' ', $throwable->getMessage()));
             }
 
             // Skip destructors and shutdown handlers inherited from the parent

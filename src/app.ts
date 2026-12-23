@@ -2,14 +2,21 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { AgentAccess } from './agent/agentAccess';
+import { clientSetup, type AgentProject } from './agent/connection';
+import { targetRefusal } from './agent/policy';
 import { collectSnippetParameters } from './panels/snippetForm';
 import { callableCode, type CallableTarget } from './run/callable';
+import { productionMessage } from './run/guard';
 import {
     FakesUnavailableError,
     NoTargetError,
     RunController,
     type FinishedRun,
+    type ProductionCheck,
+    type ProductionChoice,
     type RunRequest,
+    type RunSettings,
 } from './run/runController';
 import { resolveRunTarget } from './run/target';
 import { ScratchManager } from './scratch/scratchManager';
@@ -21,16 +28,19 @@ import type {
     HostMessage,
     PanelContext,
     PanelMessage,
+    PanelNote,
     RunView,
     StatementChange,
 } from './shared/panelMessages';
 import type { RunFrame, ScopeFrame } from './shared/protocol';
 import { getImportedSshEndpoint, listImportedSshEndpoints } from './ssh/openVsdbBridge';
 import { sameSshSource } from './ssh/types';
+import { RunOptions, type RunOptionValues } from './state/runOptions';
 import { RunStore, type RunRecord } from './state/runStore';
 import { renderSnippet, SnippetStore, type Snippet } from './state/snippetStore';
 import {
     detectTargets,
+    hasComposeFile,
     listComposeServiceNames,
     listRunningContainers,
     obviousChoice,
@@ -61,6 +71,15 @@ interface Displayed {
     finished: boolean;
 }
 
+/** Which setting each switch sits on top of. */
+const RUN_OPTION_SETTINGS: Record<keyof RunOptionValues, string> = {
+    sessionMode: 'opentinker.session.mode',
+    rollback: 'opentinker.database.rollback',
+    fake: 'opentinker.fakeSideEffects',
+};
+
+const GITIGNORE_DECLINED = 'opentinker.gitignoreDeclined';
+
 const KEYMAP_CONFLICTS: Record<string, string> = {
     'k--kato.intellij-idea-keybindings':
         'IntelliJ IDEA Keybindings binds Cmd/Ctrl+Enter to "insert line break".',
@@ -76,6 +95,7 @@ export class OpenTinkerApp implements vscode.Disposable {
     readonly folder = projectFolder(vscode.workspace.workspaceFolders ?? []);
     readonly targets: TargetStore;
     readonly store: RunStore;
+    readonly runOptions: RunOptions;
     readonly scratch?: ScratchManager;
     readonly snippets?: SnippetStore;
     readonly controller: RunController;
@@ -91,14 +111,22 @@ export class OpenTinkerApp implements vscode.Disposable {
     private lastScratch?: vscode.Uri;
     private scope: ScopeFrame | null = null;
     private scopeNote = '';
+    private targetNote?: PanelNote;
+    private targetNoteSeen = false;
+    private gitignoreNote?: PanelNote;
     private workerSource?: string;
     private booting = new Set<string>();
     private logTimer?: NodeJS.Timeout;
     private disposed = false;
     private detecting?: Promise<Target | undefined>;
+    private readonly agents: AgentAccess;
     private readonly disposables: vscode.Disposable[] = [];
 
     constructor(private readonly context: vscode.ExtensionContext) {
+        this.agents = new AgentAccess(
+            path.join(context.globalStorageUri.fsPath, 'agent'),
+            context.asAbsolutePath('dist'),
+        );
         this.targets = new TargetStore(context.workspaceState, {
             workingDir: settings.defaultWorkingDir(),
             phpBinary: settings.phpBinary(),
@@ -108,6 +136,7 @@ export class OpenTinkerApp implements vscode.Disposable {
             settings.historyLimit(),
             settings.persistResults(),
         );
+        this.runOptions = new RunOptions(context.workspaceState, () => settings.run());
         if (this.folder) {
             this.scratch = new ScratchManager(this.folder, settings.scratchDir());
             this.snippets = new SnippetStore(this.folder.uri.fsPath, settings.scratchDir());
@@ -115,11 +144,10 @@ export class OpenTinkerApp implements vscode.Disposable {
 
         this.controller = new RunController({
             workspacePath: this.workspacePath,
-            settings: () => settings.run(),
+            settings: () => this.runSettings(),
             createTransport: (target) => this.transportFor(target),
             validateTarget: (target) => this.validateTarget(target),
-            confirmProduction: (target, environment, writes) =>
-                this.confirmProduction(target, environment, writes),
+            confirmProduction: (check) => this.confirmProduction(check),
             targetFor: (key) => this.targets.forFile(key || undefined),
             previousSignatures: (key) => this.store.latestForFile(key)?.record.signatures,
             log: (line) => this.output.appendLine(line),
@@ -138,9 +166,7 @@ export class OpenTinkerApp implements vscode.Disposable {
             targetFor: (uri) => this.targets.forFile(uri.toString()),
             hasOwnTarget: (uri) => !!this.targets.fileOverride(uri.toString()),
             environment: (target) => this.controller.environment(target),
-            sessionMode: () => settings.run().sessionMode,
-            rollback: () => settings.run().rollback,
-            fake: () => settings.run().fake,
+            options: () => this.runSettings(),
             runMethods: () => settings.codeLensRunMethods(),
             tinkerModel: () => settings.codeLensTinkerModel(),
         });
@@ -170,7 +196,10 @@ export class OpenTinkerApp implements vscode.Disposable {
             this.inline,
             this.banner,
             this.results,
-            this.targets.onDidChange(() => this.refreshUi()),
+            this.targets.onDidChange(() => {
+                this.refreshUi();
+                this.refreshAgents();
+            }),
             vscode.window.registerWebviewViewProvider('opentinker.results', this.results, {
                 webviewOptions: { retainContextWhenHidden: true },
             }),
@@ -194,10 +223,16 @@ export class OpenTinkerApp implements vscode.Disposable {
         );
         this.onEditorChange();
         this.refreshUi();
+        this.refreshAgents();
     }
 
     get workspacePath(): string {
         return this.folder?.uri.fsPath ?? '';
+    }
+
+    /** The settings, with the switches in the UI on top. */
+    private runSettings(): RunSettings {
+        return { ...settings.run(), ...this.runOptions.get() };
     }
 
     dispose(): void {
@@ -258,7 +293,7 @@ export class OpenTinkerApp implements vscode.Disposable {
                 if (choice) await this.toggleFakes();
                 return undefined;
             }
-            this.showStartError(error);
+            this.showStartError(error, request.target ?? this.targets.forFile(request.key));
             return undefined;
         }
     }
@@ -407,7 +442,14 @@ export class OpenTinkerApp implements vscode.Disposable {
     }
 
     async rerunDisplayed(): Promise<void> {
-        const record = this.displayed?.record;
+        await this.rerun(this.displayed?.record);
+    }
+
+    /** Runs a recorded run's code again, exactly as it was. */
+    async rerun(
+        record: RunRecord | undefined,
+        options: Pick<RunRequest, 'rollback' | 'fake'> = {},
+    ): Promise<void> {
         if (!record?.code) return;
         let saved = this.targets.get(record.targetId);
         if (!saved && this.targets.all().length) {
@@ -426,6 +468,7 @@ export class OpenTinkerApp implements vscode.Disposable {
             sourceLine: record.sourceLine,
             imports: record.imports ?? [],
             target: saved,
+            ...options,
         });
     }
 
@@ -437,7 +480,6 @@ export class OpenTinkerApp implements vscode.Disposable {
         const [latest] = (await this.scratch?.list()) ?? [];
         const uri = latest ?? (await this.scratch?.create());
         if (!uri) return;
-        void this.scratch?.ensureGitignore();
         const editor = await this.scratch?.open(uri, vscode.ViewColumn.One);
         this.results.show(true);
         if (editor) {
@@ -451,8 +493,6 @@ export class OpenTinkerApp implements vscode.Disposable {
 
     async newScratch(content?: string, prefix?: string): Promise<vscode.Uri | undefined> {
         if (!this.requireFolder() || !this.scratch) return undefined;
-        // Asked in the background: the scratch file opens straight away.
-        void this.scratch.ensureGitignore();
         const uri = await this.scratch.create(content, prefix);
         // A new file never inherits the target of a deleted file with its name.
         await this.targets.forgetFiles([uri.toString()]);
@@ -485,6 +525,35 @@ export class OpenTinkerApp implements vscode.Disposable {
             uri = picked.uri;
         }
         await this.scratch.open(uri, vscode.ViewColumn.One);
+    }
+
+    /** The sidebar's Run button on a scratch file. */
+    async runScratchFile(uri: vscode.Uri): Promise<void> {
+        const editor = await this.scratch?.open(uri, vscode.ViewColumn.One);
+        if (editor) await this.runEditor(editor, 'file');
+    }
+
+    async deleteScratch(uri: vscode.Uri): Promise<void> {
+        if (!this.scratch?.isScratch(uri)) return;
+        const name = path.basename(uri.fsPath);
+        const choice = await vscode.window.showWarningMessage(
+            `Delete ${name}?`,
+            { modal: true, detail: 'You can restore it from the trash.' },
+            'Move to Trash',
+        );
+        if (choice !== 'Move to Trash') return;
+        await vscode.workspace.fs.delete(uri, { useTrash: true });
+        const key = uri.toString();
+        await this.targets.forgetFiles([key]);
+        if (this.lastScratch?.toString() === key) this.lastScratch = undefined;
+        const tabs = vscode.window.tabGroups.all
+            .flatMap((group) => group.tabs)
+            .filter(
+                (tab) =>
+                    tab.input instanceof vscode.TabInputText && tab.input.uri.toString() === key,
+            );
+        await vscode.window.tabGroups.close(tabs);
+        this.refreshUi();
     }
 
     async tinkerModel(className: string): Promise<void> {
@@ -543,7 +612,7 @@ export class OpenTinkerApp implements vscode.Disposable {
         if (!snippet) return;
         const fresh =
             (await this.snippets?.list())?.find((item) => item.id === snippet.id) ?? snippet;
-        const values = await collectSnippetParameters(fresh);
+        const values = await collectSnippetParameters(fresh, this.currentTarget()?.name);
         if (!values) return;
         try {
             await this.run({
@@ -577,7 +646,7 @@ export class OpenTinkerApp implements vscode.Disposable {
             },
             async () => {
                 try {
-                    const session = await this.controller.sessionFor(target);
+                    const session = await this.controller.currentSessionFor(target);
                     const hints = await session.modelHints();
                     if (!hints.count) {
                         void vscode.window.showWarningMessage(
@@ -626,15 +695,13 @@ export class OpenTinkerApp implements vscode.Disposable {
         );
         const obvious = obviousChoice(candidates);
         if (obvious) {
+            // Said in the panel, next to the results: a notification would cover them.
+            this.targetNote = {
+                id: 'target',
+                text: `Found your app. Code runs ${obvious.target.kind === 'compose' ? `in the Docker Compose service ${obvious.target.service}` : 'with PHP on this machine'}.`,
+                action: 'Change target',
+            };
             await this.adopt(obvious.target);
-            void vscode.window
-                .showInformationMessage(
-                    `OpenTinker will run code in ${obvious.target.name} (${obvious.reason.toLowerCase()}).`,
-                    'Change',
-                )
-                .then((choice) => {
-                    if (choice) void this.selectTarget();
-                });
             return obvious.target;
         }
         if (candidates.length)
@@ -664,6 +731,7 @@ export class OpenTinkerApp implements vscode.Disposable {
 
     async selectTarget(forFile?: vscode.Uri): Promise<void> {
         if (!this.requireFolder()) return;
+        this.targetNote = undefined;
         await this.pickTarget({
             forFile,
             title: forFile
@@ -819,6 +887,17 @@ export class OpenTinkerApp implements vscode.Disposable {
         ]);
         openTargetForm({
             existing,
+            draft: existing
+                ? undefined
+                : {
+                      kind: hasComposeFile(this.workspacePath)
+                          ? 'compose'
+                          : !existsSync(path.join(this.workspacePath, 'vendor')) &&
+                              containers.length
+                            ? 'docker'
+                            : 'local',
+                  },
+            composeFile: hasComposeFile(this.workspacePath),
             services,
             containers,
             endpoints: endpoints ?? [],
@@ -828,7 +907,10 @@ export class OpenTinkerApp implements vscode.Disposable {
                 await this.targets.save(target);
                 this.controller.invalidate(target.id);
                 if (use || !this.targets.active()) await this.targets.setActive(target.id);
-                void vscode.window.showInformationMessage(`Saved target ${target.name}.`);
+                void vscode.window.setStatusBarMessage(
+                    `OpenTinker: saved target ${target.name}`,
+                    3000,
+                );
             },
             remove: async (target) => {
                 this.controller.invalidate(target.id);
@@ -1097,52 +1179,102 @@ export class OpenTinkerApp implements vscode.Disposable {
         this.sidebar.refresh();
     }
 
-    // ---- Settings toggles ------------------------------------------------------
+    // ---- Run options ---------------------------------------------------------
+
+    /** One place for all three switches, opened from the status bar and CodeLens. */
+    async pickRunOptions(): Promise<void> {
+        const now = this.runSettings();
+        const items: Array<vscode.QuickPickItem & { option: keyof RunOptionValues }> = [
+            {
+                option: 'sessionMode',
+                label: '$(history) Keep variables',
+                description: 'between runs, like a REPL',
+                detail: 'Otherwise every run starts from a freshly booted app.',
+                picked: now.sessionMode === 'keep',
+            },
+            {
+                option: 'rollback',
+                label: '$(shield) Roll back the database',
+                description: 'after each run',
+                detail: 'See which rows would change without saving them.',
+                picked: now.rollback,
+            },
+            {
+                option: 'fake',
+                label: '$(debug-disconnect) Fake side effects',
+                description: 'mail, notifications, jobs and Laravel HTTP calls',
+                detail: 'See what would be sent without sending it.',
+                picked: now.fake,
+            },
+        ];
+        const picked = await vscode.window.showQuickPick(items, {
+            canPickMany: true,
+            title: 'How should OpenTinker run code?',
+            placeHolder: 'Tick the options you want, then press Enter',
+        });
+        if (!picked) return;
+        const on = (option: keyof RunOptionValues): boolean =>
+            picked.some((item) => item.option === option);
+        await this.setRunOptions({
+            sessionMode: on('sessionMode') ? 'keep' : 'fresh',
+            rollback: on('rollback'),
+            fake: on('fake'),
+        });
+    }
 
     async toggleSessionMode(): Promise<void> {
-        const next = settings.run().sessionMode === 'fresh' ? 'keep' : 'fresh';
-        await settings.setSessionMode(next);
-        void vscode.window.setStatusBarMessage(
-            next === 'fresh'
-                ? 'OpenTinker: each run starts fresh'
-                : 'OpenTinker: variables now carry over between runs',
-            3000,
+        const next = this.runSettings().sessionMode === 'fresh' ? 'keep' : 'fresh';
+        await this.setRunOptions(
+            { sessionMode: next },
+            next === 'fresh' ? 'each run starts fresh' : 'variables now carry over between runs',
         );
     }
 
     async toggleRollback(): Promise<void> {
-        const next = !settings.run().rollback;
-        await settings.setRollback(next);
-        void vscode.window.setStatusBarMessage(
-            next
-                ? 'OpenTinker: database changes will be rolled back'
-                : 'OpenTinker: database changes will be kept',
-            3000,
+        const next = !this.runSettings().rollback;
+        await this.setRunOptions(
+            { rollback: next },
+            next ? 'database changes will be rolled back' : 'database changes will be kept',
         );
     }
 
     async toggleFakes(): Promise<void> {
-        const next = !settings.run().fake;
-        await settings.setFakeSideEffects(next);
-        void vscode.window.setStatusBarMessage(
+        const next = !this.runSettings().fake;
+        await this.setRunOptions(
+            { fake: next },
             next
-                ? 'OpenTinker: mail, notifications, jobs and HTTP calls will be faked'
-                : 'OpenTinker: side effects will be real',
-            3000,
+                ? 'mail, notifications, jobs and HTTP calls will be faked'
+                : 'side effects will be real',
         );
     }
 
+    private async setRunOptions(change: Partial<RunOptionValues>, message = ''): Promise<void> {
+        await this.runOptions.set(change);
+        this.refreshUi();
+        if (message) void vscode.window.setStatusBarMessage(`OpenTinker: ${message}`, 3000);
+    }
+
+    /** Boots the app again. */
     async restartSession(): Promise<void> {
-        const target = this.targets.get(this.displayed?.record.targetId) ?? this.currentTarget();
-        try {
-            await this.controller.restartSession(target);
-            this.scope = null;
-            this.scopeNote = 'Session reset.';
-            this.results.post({ kind: 'scope', scope: null, note: this.scopeNote });
-            void vscode.window.setStatusBarMessage('OpenTinker: session reset', 3000);
-        } catch (error) {
-            this.showError(error);
-        }
+        await this.controller.restartSession(this.sessionTarget());
+        this.forgetScope('Session restarted. Run some code to see its variables.');
+        void vscode.window.setStatusBarMessage('OpenTinker: session restarted', 3000);
+    }
+
+    /** Empties the kept session, without booting the app again if possible. */
+    async clearVariables(): Promise<void> {
+        await this.controller.clearVariables(this.sessionTarget());
+        this.forgetScope('Variables cleared. Run some code to see new ones.');
+    }
+
+    private sessionTarget(): Target | undefined {
+        return this.targets.get(this.displayed?.record.targetId) ?? this.currentTarget();
+    }
+
+    private forgetScope(note: string): void {
+        this.scope = null;
+        this.scopeNote = note;
+        this.results.post({ kind: 'scope', scope: null, note });
     }
 
     clearResults(): void {
@@ -1181,6 +1313,8 @@ export class OpenTinkerApp implements vscode.Disposable {
                 this.results.post({ kind: 'scope', scope });
             }),
             controller.onDidFinishRun.event((finished) => {
+                if (this.isScratchKey(finished.record.key)) void this.askAboutGitignore();
+                this.showNextNote();
                 if (this.displayed?.record.id === finished.record.id) {
                     this.displayed = {
                         record: finished.record,
@@ -1243,8 +1377,39 @@ export class OpenTinkerApp implements vscode.Disposable {
             sessionMode: record.sessionMode ?? 'keep',
             rollback: record.rollback ?? false,
             fake: record.fake ?? false,
+            reloaded: record.reloaded ?? [],
             at: record.at,
         };
+    }
+
+    /** After the first scratch run, so the question does not come before the first result. */
+    private async askAboutGitignore(): Promise<void> {
+        if (this.gitignoreNote || this.context.workspaceState.get<boolean>(GITIGNORE_DECLINED))
+            return;
+        const question = await this.scratch?.gitignoreQuestion();
+        if (!question) return;
+        this.gitignoreNote = { id: 'gitignore', text: question, action: 'Update .gitignore' };
+        this.refreshUi();
+    }
+
+    /** "Found your app" is news for one run; then the next note can take its place. */
+    private showNextNote(): void {
+        if (this.targetNoteSeen) this.targetNote = undefined;
+        this.targetNoteSeen = !!this.targetNote;
+        this.refreshUi();
+    }
+
+    private async answerNote(id: PanelNote['id'], accept: boolean): Promise<void> {
+        if (id === 'target') {
+            this.targetNote = undefined;
+            this.refreshUi();
+            if (accept) await this.selectTarget();
+            return;
+        }
+        this.gitignoreNote = undefined;
+        this.refreshUi();
+        if (accept) await this.scratch?.updateGitignore();
+        else await this.context.workspaceState.update(GITIGNORE_DECLINED, true);
     }
 
     /** The target the panel's Run button will use (see runFromPanel). */
@@ -1259,7 +1424,7 @@ export class OpenTinkerApp implements vscode.Disposable {
     private panelContext(): PanelContext {
         // The header must describe where Run goes next, not where the shown run went.
         const target = this.panelTarget();
-        const run = settings.run();
+        const run = this.runSettings();
         return {
             targetName: target?.name ?? 'No target',
             targetDetail: target ? targetDetail(target, this.workspacePath) : '',
@@ -1268,9 +1433,12 @@ export class OpenTinkerApp implements vscode.Disposable {
             rollback: run.rollback,
             fake: run.fake,
             state: this.controller.state,
+            phase: this.controller.phase,
+            pending: this.controller.pending?.label,
             fork: this.controller.info(target)?.capabilities?.fork ?? true,
             hasTarget: !!target,
             scratchName: this.lastScratch ? path.basename(this.lastScratch.fsPath) : '',
+            note: this.targetNote ?? this.gitignoreNote,
         };
     }
 
@@ -1303,8 +1471,20 @@ export class OpenTinkerApp implements vscode.Disposable {
                         return this.runFromPanel();
                     case 'stop':
                         return this.controller.stop();
+                    case 'rerun':
+                        return this.rerunDisplayed();
+                    case 'runAndKeep': {
+                        // What was faked stays faked: only the database part was approved.
+                        const record = this.displayed?.record;
+                        return this.rerun(record, {
+                            rollback: false,
+                            ...(record?.fake ? { fake: true } : {}),
+                        });
+                    }
                     case 'restartSession':
                         return this.restartSession();
+                    case 'clearVariables':
+                        return this.clearVariables();
                     case 'clear':
                         return this.clearResults();
                     case 'toggleMode':
@@ -1324,9 +1504,7 @@ export class OpenTinkerApp implements vscode.Disposable {
                         );
                     }
                     case 'refreshScope': {
-                        const target =
-                            this.targets.get(this.displayed?.record.targetId) ??
-                            this.currentTarget();
+                        const target = this.sessionTarget();
                         const scope = target
                             ? await this.controller.scope(target).catch(() => undefined)
                             : undefined;
@@ -1341,6 +1519,8 @@ export class OpenTinkerApp implements vscode.Disposable {
                         return;
                 }
                 return;
+            case 'note':
+                return this.answerNote(message.id, message.accept);
             case 'openLine': {
                 const key = this.displayed?.record.key;
                 if (!key) return;
@@ -1351,8 +1531,7 @@ export class OpenTinkerApp implements vscode.Disposable {
                 return;
             }
             case 'openFile': {
-                const target =
-                    this.targets.get(this.displayed?.record.targetId) ?? this.currentTarget();
+                const target = this.sessionTarget();
                 const local = target
                     ? toLocalPath(target, message.file, this.workspacePath)
                     : undefined;
@@ -1390,11 +1569,12 @@ export class OpenTinkerApp implements vscode.Disposable {
 
     private refreshUi(): void {
         const target = this.currentTarget();
-        const run = settings.run();
+        const run = this.runSettings();
         this.statusBar.update({
             target,
             environment: target ? this.controller.environment(target) : '',
             state: this.controller.state,
+            confirming: this.controller.phase === 'confirming',
             sessionMode: run.sessionMode,
             rollback: run.rollback,
             fake: run.fake,
@@ -1408,7 +1588,9 @@ export class OpenTinkerApp implements vscode.Disposable {
     }
 
     private statusText(): string {
-        const state = this.controller.state;
+        const { state, phase } = this.controller;
+        if (phase === 'confirming') return 'waiting for you';
+        if (phase === 'reloading') return 'reloading';
         if (state !== 'idle') return state;
         const target = this.currentTarget();
         if (target && this.booting.has(target.id)) return 'starting';
@@ -1435,12 +1617,17 @@ export class OpenTinkerApp implements vscode.Disposable {
 
     private onConfigChange(event: vscode.ConfigurationChangeEvent): void {
         if (!event.affectsConfiguration('opentinker')) return;
+        const edited = (Object.keys(RUN_OPTION_SETTINGS) as Array<keyof RunOptionValues>).filter(
+            (name) => event.affectsConfiguration(RUN_OPTION_SETTINGS[name]),
+        );
+        if (edited.length) void this.runOptions.forget(edited).then(() => this.refreshUi());
         if (
             event.affectsConfiguration('opentinker.bootstrap') ||
             event.affectsConfiguration('opentinker.php.binary') ||
             event.affectsConfiguration('opentinker.ssh.phpBinary')
         ) {
             this.controller.invalidateAll();
+            this.refreshAgents();
         }
         if (event.affectsConfiguration('opentinker.results.location') && this.displayed)
             this.results.show(true);
@@ -1463,20 +1650,97 @@ export class OpenTinkerApp implements vscode.Disposable {
             {
                 workspaceFolder: this.workspacePath,
                 workingDir: target.kind === 'local' ? this.workspacePath : target.workingDir,
-                // opentinker.php.binary is a path on this machine; containers get plain php.
-                phpBinary:
-                    target.phpBinary ||
-                    (target.kind === 'ssh'
-                        ? settings.sshPhpBinary()
-                        : target.kind === 'local'
-                          ? settings.phpBinary()
-                          : 'php'),
+                phpBinary: this.phpBinaryFor(target),
                 storageDir: storage.fsPath,
                 workerSource: this.workerSource,
                 bootstrap: target.bootstrap || settings.bootstrap(),
             },
             target.kind === 'ssh' ? target.source : undefined,
         );
+    }
+
+    private phpBinaryFor(target: Target): string {
+        if (target.phpBinary) return target.phpBinary;
+        if (target.kind === 'ssh') return settings.sshPhpBinary();
+        // opentinker.php.binary is a path on this machine; containers get plain php.
+        return target.kind === 'local' ? settings.phpBinary() : 'php';
+    }
+
+    // ---- AI agents -----------------------------------------------------
+
+    /** Lets an AI agent run code in this app, and copies the setup for it. */
+    async connectAgent(): Promise<void> {
+        if (!this.requireFolder()) return;
+        const target = await this.targetOrAsk();
+        if (!target) return;
+        const refused = targetRefusal(target);
+        if (refused) {
+            void vscode.window.showWarningMessage(refused);
+            return;
+        }
+        const picked = await vscode.window.showQuickPick(
+            [
+                {
+                    label: 'Claude Code',
+                    description: 'copies a command for your terminal',
+                    client: 'claude' as const,
+                    next: 'Paste the command in a terminal opened in this project.',
+                },
+                {
+                    label: 'Copilot, Cursor and others',
+                    description: 'copies JSON for .mcp.json or your agent’s MCP settings',
+                    client: 'json' as const,
+                    next: 'Paste the JSON in your agent’s MCP configuration file.',
+                },
+            ],
+            {
+                title: `Let an AI agent run code in ${path.basename(this.workspacePath)}?`,
+                placeHolder:
+                    'Rollback and fakes are always on, and it only works where APP_ENV is local',
+            },
+        );
+        if (!picked) return;
+        const server = await this.agents.connect(this.agentProject(target));
+        await vscode.env.clipboard.writeText(clientSetup(picked.client, server));
+        const choice = await vscode.window.showInformationMessage(
+            `Copied. ${picked.next}`,
+            'What it can do',
+        );
+        if (choice)
+            await vscode.env.openExternal(
+                vscode.Uri.parse('https://github.com/Spicy-Brain/OpenTinker#ai-agents'),
+            );
+    }
+
+    async disconnectAgents(): Promise<void> {
+        if (!this.requireFolder()) return;
+        const connected = await this.agents.isConnected(this.workspacePath);
+        await this.agents.disconnect(this.workspacePath);
+        void vscode.window.showInformationMessage(
+            connected
+                ? 'Agents can no longer run code in this project.'
+                : 'No agent is connected to this project.',
+        );
+    }
+
+    private agentProject(target: Target): AgentProject {
+        return {
+            workspace: this.workspacePath,
+            target,
+            phpBinary: this.phpBinaryFor(target),
+            bootstrap: target.bootstrap || settings.bootstrap(),
+        };
+    }
+
+    /** Keeps connected agents on the target and version in use here. */
+    private refreshAgents(): void {
+        const target = this.folder && this.targets.active();
+        if (!target) return;
+        void this.agents
+            .refresh(this.agentProject(target))
+            .catch((error: unknown) =>
+                this.output.appendLine(`could not update agent access: ${String(error)}`),
+            );
     }
 
     private async validateTarget(target: Target): Promise<void> {
@@ -1489,36 +1753,31 @@ export class OpenTinkerApp implements vscode.Disposable {
         }
     }
 
-    private async confirmProduction(
-        target: Target,
-        environment: string,
-        writes: string[],
-    ): Promise<boolean> {
-        const { rollback, fake } = settings.run();
-        const safety =
-            rollback && fake
-                ? 'Database changes will be rolled back, and mail, notifications, jobs and Laravel HTTP client calls faked. Files, cache, events and other HTTP clients are real.'
-                : rollback
-                  ? 'Database changes will be rolled back; mail, queues, files and external calls will not.'
-                  : fake
-                    ? 'Mail, notifications, jobs and Laravel HTTP client calls will be faked. Database changes, files, cache and other HTTP clients are real.'
-                    : '';
+    private async confirmProduction(check: ProductionCheck): Promise<ProductionChoice | undefined> {
+        const { target, environment } = check;
         const production = isProduction(environment) || isProduction(target.environment);
-        const detail = [
-            production
-                ? `${target.name} (${targetSummary(target)}) reports APP_ENV=${environment}.`
-                : `${target.name} (${targetSummary(target)}) is a remote server and its environment is "${environment}", so OpenTinker treats it as production. Set the target's environment to change that.`,
-            writes.length ? `This code looks like it will ${joinList(writes)}.` : '',
-            safety,
-        ]
-            .filter(Boolean)
-            .join('\n\n');
+        const run = production ? 'Run on production' : 'Run';
+        const offerRollback = check.canRollBack && !check.rollback;
         const choice = await vscode.window.showWarningMessage(
             production ? 'Run this on PRODUCTION?' : `Run this on ${target.name}?`,
-            { modal: true, detail },
-            production ? 'Run on production' : 'Run',
+            {
+                modal: true,
+                detail: productionMessage({
+                    ...check,
+                    // "Local PHP (local php)" would say the same thing twice.
+                    target:
+                        target.kind === 'local'
+                            ? target.name
+                            : `${target.name} (${targetSummary(target)})`,
+                    production,
+                }),
+            },
+            // The first button is the default one, so Enter picks the safer run.
+            ...(offerRollback ? ['Run with rollback'] : []),
+            run,
         );
-        return choice !== undefined;
+        if (choice === 'Run with rollback') return 'rollback';
+        return choice === run ? 'run' : undefined;
     }
 
     private async pickSnippet(title: string): Promise<Snippet | undefined> {
@@ -1553,8 +1812,7 @@ export class OpenTinkerApp implements vscode.Disposable {
         return false;
     }
 
-    private showStartError(error: unknown): void {
-        const target = this.currentTarget();
+    private showStartError(error: unknown, target = this.currentTarget()): void {
         const message = target
             ? explain(error, target)
             : error instanceof Error
@@ -1606,9 +1864,4 @@ function sameRuntime(a: Target, b: Target): boolean {
     if (a.kind === 'ssh' && b.kind === 'ssh')
         return a.host === b.host && a.user === b.user && a.port === b.port;
     return a.kind === 'local';
-}
-
-function joinList(items: string[]): string {
-    if (items.length < 2) return items.join('');
-    return `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
 }

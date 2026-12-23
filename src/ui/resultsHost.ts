@@ -50,7 +50,11 @@ export class ResultsHost implements vscode.WebviewViewProvider, vscode.Disposabl
                 localResourceRoots: [this.webviewRoot()],
             },
         );
-        panel.iconPath = vscode.Uri.joinPath(this.extensionUri, 'media', 'opentinker.svg');
+        // Tab icons are drawn as they are, not tinted, so each theme needs its own.
+        panel.iconPath = {
+            light: vscode.Uri.joinPath(this.extensionUri, 'media', 'opentinker-light.svg'),
+            dark: vscode.Uri.joinPath(this.extensionUri, 'media', 'opentinker-dark.svg'),
+        };
         this.panel = panel;
         this.attach(panel.webview);
         const disposed = panel.onDidDispose(() => {

@@ -1,7 +1,8 @@
 import { posix } from 'node:path';
+import { normalizeEnvironment, type Environment } from '../shared/environment';
 import { isSshEndpoint, type SshEndpoint } from '../ssh/types';
 
-export type Environment = 'local' | 'staging' | 'production' | 'unknown';
+export { normalizeEnvironment, type Environment };
 
 interface TargetBase {
     id: string;
@@ -44,19 +45,6 @@ export type Target = LocalTarget | ComposeTarget | DockerTarget | SshTargetProfi
 export type TargetKind = Target['kind'];
 
 const ENVIRONMENTS: Environment[] = ['local', 'staging', 'production', 'unknown'];
-
-/**
- * Maps an APP_ENV value to an environment. Anything that looks like production
- * ("production-eu", "prd", "prod-1") counts as production: a wrong guess here
- * must cost a prompt, never a missing one.
- */
-export function normalizeEnvironment(value: string | undefined): Environment {
-    const lower = (value ?? '').trim().toLowerCase();
-    if (lower.includes('prod') || /(^|[^a-z])(prd|live)([^a-z]|$)/.test(lower)) return 'production';
-    if (/^(staging|stage|stg|uat)([^a-z]|$)/.test(lower)) return 'staging';
-    if (/^(local|dev|development|testing|test)([^a-z]|$)/.test(lower)) return 'local';
-    return 'unknown';
-}
 
 export function isProduction(environment: string | undefined): boolean {
     return normalizeEnvironment(environment) === 'production';

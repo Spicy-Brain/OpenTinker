@@ -12,7 +12,7 @@ namespace OpenTinker;
  */
 final class Protocol
 {
-    public const VERSION = 2;
+    public const VERSION = 3;
 
     /** Statement index of the currently executing statement. */
     public int $stmt = 0;

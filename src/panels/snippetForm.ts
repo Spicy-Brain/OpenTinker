@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import type { Snippet } from '../state/snippetStore';
+import { FORM_STYLES } from '../ui/formStyles';
 
 export function collectSnippetParameters(
     snippet: Snippet,
+    /** Where it will run, to say so on the form. */
+    targetName?: string,
 ): Promise<Record<string, string> | undefined> {
     if (snippet.parameters.length === 0) return Promise.resolve({});
     return new Promise((resolve) => {
@@ -18,16 +21,13 @@ export function collectSnippetParameters(
         panel.webview.html = `<!doctype html><html lang="en"><head><meta charset="UTF-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}';" />
 <style nonce="${nonce}">
-body { font: var(--vscode-font-size) var(--vscode-font-family); color: var(--vscode-foreground); background: var(--vscode-editor-background); padding: 20px; max-width: 620px; }
-label { display: block; margin: 14px 0; font-weight: 600; }
-input, textarea, select { box-sizing: border-box; display: block; width: 100%; margin-top: 5px; padding: 7px; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border); font: inherit; }
-button { padding: 7px 14px; border: 0; color: var(--vscode-button-foreground); background: var(--vscode-button-background); cursor: pointer; }
-small { display: block; opacity: .8; margin-top: 3px; font-weight: normal; }
-</style></head><body><h1>${escapeHtml(snippet.name)}</h1><p>Enter values for this snippet. It will run on the selected OpenTinker target.</p><form id="form"></form>
+${FORM_STYLES}
+</style></head><body><h1>${escapeHtml(snippet.name)}</h1><p class="lead">${escapeHtml(snippet.description || 'Fill in the values to run this snippet.')}${targetName ? ` Runs on ${escapeHtml(targetName)}.` : ''}</p><form id="form"></form>
 <script nonce="${nonce}">
 const vscode = acquireVsCodeApi();
 const parameters = ${parameters};
 const form = document.getElementById('form');
+const hints = { string: 'Text', number: 'Number', bool: 'True or false', json: 'JSON' };
 for (const param of parameters) {
     const label = document.createElement('label');
     label.textContent = param.name;
@@ -46,10 +46,14 @@ for (const param of parameters) {
     }
     input.name = param.name;
     label.appendChild(input);
-    const hint = document.createElement('small'); hint.textContent = param.type; label.appendChild(hint);
+    const hint = document.createElement('small'); hint.textContent = hints[param.type] || param.type; label.appendChild(hint);
     form.appendChild(label);
 }
-const button = document.createElement('button'); button.type = 'submit'; button.textContent = 'Run snippet'; form.appendChild(button);
+const actions = document.createElement('div'); actions.className = 'actions';
+const run = document.createElement('button'); run.type = 'submit'; run.className = 'btn primary'; run.textContent = 'Run snippet';
+const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'btn'; cancel.textContent = 'Cancel';
+cancel.addEventListener('click', () => vscode.postMessage({ kind: 'cancel' }));
+actions.append(run, cancel); form.appendChild(actions);
 form.querySelector('input, textarea, select')?.focus();
 form.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -67,6 +71,10 @@ form.addEventListener('submit', (event) => {
 </script></body></html>`;
         let settled = false;
         panel.webview.onDidReceiveMessage((message: { kind?: string; values?: unknown }) => {
+            if (message.kind === 'cancel') {
+                panel.dispose();
+                return;
+            }
             if (
                 settled ||
                 message.kind !== 'submit' ||

@@ -452,10 +452,10 @@ final class SideEffects
         $channels = array_map('strval', (array) ($send['channels'] ?? []));
         $to = $notifiable instanceof \Illuminate\Notifications\AnonymousNotifiable
             ? implode(', ', array_map(static fn ($route) => is_scalar($route) ? (string) $route : get_debug_type($route), $notifiable->routes))
-            : $notifiableClass . ($key !== '' ? ' #' . $key : '');
+            : ClassName::of($notifiableClass) . ($key !== '' ? ' #' . $key : '');
         $effect = [
             'kind' => 'notification',
-            'summary' => $this->limit("{$notificationClass} to {$to}" . ($channels ? ' via ' . implode(', ', $channels) : '')),
+            'summary' => $this->limit(ClassName::of($notificationClass) . " to {$to}" . ($channels ? ' via ' . implode(', ', $channels) : '')),
         ];
 
         $notification = $send['notification'] ?? null;
@@ -536,13 +536,13 @@ final class SideEffects
     private function describeJob(mixed $job, string $how, string $queue = ''): array
     {
         $summary = match (true) {
-            $job instanceof \Illuminate\Mail\SendQueuedMailable => 'Queued mail ' . get_class($job->mailable)
+            $job instanceof \Illuminate\Mail\SendQueuedMailable => 'Queued mail ' . ClassName::of($job->mailable)
                 . $this->recipients($job->mailable),
-            $job instanceof \Illuminate\Events\CallQueuedListener => 'Queued listener ' . $job->class,
-            $job instanceof \Illuminate\Broadcasting\BroadcastEvent => 'Broadcast ' . get_class($job->event),
+            $job instanceof \Illuminate\Events\CallQueuedListener => 'Queued listener ' . ClassName::of($job->class),
+            $job instanceof \Illuminate\Broadcasting\BroadcastEvent => 'Broadcast ' . ClassName::of($job->event),
             $job instanceof \Illuminate\Queue\CallQueuedClosure => 'Closure job',
-            is_object($job) => get_class($job),
-            default => (string) $job,
+            is_object($job) => ClassName::of($job),
+            default => ClassName::of((string) $job),
         };
         if ($queue === '' && is_object($job) && isset($job->queue) && is_string($job->queue)) {
             $queue = $job->queue;
@@ -565,7 +565,7 @@ final class SideEffects
 
         return [
             'kind' => 'job',
-            'summary' => $this->limit('Raw queue payload' . (is_string($name) && $name !== '' ? ' ' . $name : (is_string($payload) ? ', ' . strlen($payload) . ' bytes' : '')) . $queue),
+            'summary' => $this->limit('Raw queue payload' . (is_string($name) && $name !== '' ? ' ' . ClassName::of($name) : (is_string($payload) ? ', ' . strlen($payload) . ' bytes' : '')) . $queue),
         ];
     }
 

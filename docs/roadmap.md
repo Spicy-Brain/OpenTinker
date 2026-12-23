@@ -7,7 +7,7 @@ Status legend: `[x]` implemented, `[~]` partly implemented, `[ ]` planned.
 - [x] Fresh session per run (fork from the booted app), with keep-session as an option
 - [x] Stop without restarting PHP; clean reporting of fatals, `exit()` and crashes
 - [x] Statement splitting with the app's php-parser; syntax errors before running
-- [x] Protocol v2 handshake with versions and capabilities
+- [x] Protocol v3 handshake with versions and capabilities
 - [x] Worker split into classes and built into one file
 - [x] Integration tests against real apps in CI (PHP 8.1–8.5, Laravel 10–13, PsySH
       before and after 0.12.22) and a real VS Code end-to-end suite
@@ -20,7 +20,13 @@ Status legend: `[x]` implemented, `[~]` partly implemented, `[ ]` planned.
 - [x] Error display: scratch line first, clickable app frames, hidden internals
 - [x] `dd()`/`exit()` end runs cleanly
 - [x] Eloquent model cards
-- [x] Database rollback toggle; production guard for writes
+- [x] Database rollback with a count of the rows it undid; production guard that names
+      calls it can't see into and offers rollback
+- [x] Boot again when loaded code changes; a warning in kept sessions
+- [x] Fakes for mail, notifications, jobs and HTTP calls
+- [x] Switches kept per person and workspace, not in project settings
+- [x] Transports tested for real in CI: local, `docker exec`, Compose and SSH
+- [x] AI agent access over MCP, with rollback and fakes forced on
 - [x] Per-statement timing and N+1 hints
 - [x] Model hints for autocomplete; Intelephense check
 - [x] Tinker This Model, Run Clipboard, Run Selection in any PHP file
@@ -36,6 +42,8 @@ Status legend: `[x]` implemented, `[~]` partly implemented, `[ ]` planned.
 - [ ] Richer `//?` probes (loop iterations, timing)
 - [ ] Finer error positions inside multi-line statements (PsySH pretty-prints code)
 - [ ] Dump theme options beyond the VS Code colours
+- [ ] Split `src/app.ts` into smaller modules
+- [ ] Laravel Boost interoperability for connected agents
 
 ## Windows / WSL
 
@@ -49,10 +57,9 @@ See [wsl-support.md](wsl-support.md) for the full plan.
 ## Release
 
 - [x] Marketplace/Open VSX listing assets: PNG icon, README, changelog
-- [ ] Hero screenshot for the README and walkthrough images
+- [x] Hero screenshot for the README
 - [x] Release checklist and a release workflow that verifies and packages the VSIX (see
       [store-release-plan.md](store-release-plan.md))
-- [ ] Demo GIF
+- [x] Demo GIF
 - [ ] First store upload (preview), by hand
-- [ ] Optional Laravel Boost MCP interoperability
 - [ ] 1.0

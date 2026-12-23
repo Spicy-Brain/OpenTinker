@@ -102,7 +102,8 @@
             {
                 "command": "opentinker.rerun",
                 "title": "Run Again",
-                "category": "OpenTinker"
+                "category": "OpenTinker",
+                "icon": "$(play)"
             },
             {
                 "command": "opentinker.newScratch",
@@ -114,6 +115,18 @@
                 "command": "opentinker.openScratch",
                 "title": "Open Scratch File…",
                 "category": "OpenTinker"
+            },
+            {
+                "command": "opentinker.runScratchFile",
+                "title": "Run Scratch File",
+                "category": "OpenTinker",
+                "icon": "$(play)"
+            },
+            {
+                "command": "opentinker.deleteScratch",
+                "title": "Delete Scratch File",
+                "category": "OpenTinker",
+                "icon": "$(trash)"
             },
             {
                 "command": "opentinker.selectTarget",
@@ -138,6 +151,12 @@
                 "icon": "$(gear)"
             },
             {
+                "command": "opentinker.runOptions",
+                "title": "Run Options…",
+                "category": "OpenTinker",
+                "icon": "$(settings)"
+            },
+            {
                 "command": "opentinker.toggleSessionMode",
                 "title": "Toggle Fresh / Keep Session",
                 "category": "OpenTinker"
@@ -154,9 +173,19 @@
             },
             {
                 "command": "opentinker.restartSession",
-                "title": "Reset Kept Session",
+                "title": "Restart Session (Boot the App Again)",
                 "category": "OpenTinker",
                 "icon": "$(debug-restart)"
+            },
+            {
+                "command": "opentinker.connectAgent",
+                "title": "Connect an AI Agent…",
+                "category": "OpenTinker"
+            },
+            {
+                "command": "opentinker.disconnectAgents",
+                "title": "Disconnect AI Agents",
+                "category": "OpenTinker"
             },
             {
                 "command": "opentinker.saveSnippet",
@@ -293,18 +322,6 @@
             ]
         },
         "menus": {
-            "editor/title/run": [
-                {
-                    "command": "opentinker.runFile",
-                    "when": "opentinker.isScratch && !opentinker.running",
-                    "group": "navigation@0"
-                },
-                {
-                    "command": "opentinker.stop",
-                    "when": "opentinker.isScratch && opentinker.running",
-                    "group": "navigation@0"
-                }
-            ],
             "editor/context": [
                 {
                     "command": "opentinker.runSelection",
@@ -394,6 +411,21 @@
                     "command": "opentinker.newScratch",
                     "when": "view == opentinker.main && viewItem == group-scratch",
                     "group": "inline"
+                },
+                {
+                    "command": "opentinker.runScratchFile",
+                    "when": "view == opentinker.main && viewItem == scratch",
+                    "group": "inline"
+                },
+                {
+                    "command": "opentinker.deleteScratch",
+                    "when": "view == opentinker.main && viewItem == scratch",
+                    "group": "2_delete"
+                },
+                {
+                    "command": "opentinker.rerun",
+                    "when": "view == opentinker.main && viewItem == run",
+                    "group": "inline"
                 }
             ],
             "commandPalette": [
@@ -411,6 +443,14 @@
                 },
                 {
                     "command": "opentinker.rerun",
+                    "when": "false"
+                },
+                {
+                    "command": "opentinker.runScratchFile",
+                    "when": "false"
+                },
+                {
+                    "command": "opentinker.deleteScratch",
                     "when": "false"
                 }
             ],
@@ -519,7 +559,7 @@
                         "never"
                     ],
                     "enumDescriptions": [
-                        "Ask only when the code looks like it changes data or has side effects. OpenTinker cannot see what your application's own methods do, so this can miss writes.",
+                        "Ask when the code looks like it changes data or has side effects, or calls code of yours that OpenTinker cannot see into. It can still miss effects, such as those of model observers.",
                         "Ask before every run on production.",
                         "Never ask."
                     ],

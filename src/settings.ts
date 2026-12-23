@@ -64,13 +64,4 @@ export const settings = {
     persistResults(): boolean {
         return config().get<boolean>('history.persistResults', false);
     },
-    async setSessionMode(mode: 'fresh' | 'keep'): Promise<void> {
-        await config().update('session.mode', mode, vscode.ConfigurationTarget.Workspace);
-    },
-    async setRollback(enabled: boolean): Promise<void> {
-        await config().update('database.rollback', enabled, vscode.ConfigurationTarget.Workspace);
-    },
-    async setFakeSideEffects(enabled: boolean): Promise<void> {
-        await config().update('fakeSideEffects', enabled, vscode.ConfigurationTarget.Workspace);
-    },
 };

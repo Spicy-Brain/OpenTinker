@@ -9,8 +9,9 @@ declare(strict_types=1);
  *   php test/integration/worker.php --command="docker compose exec -T app php /tmp/worker.php --base-path=/var/www"
  *
  * Add --laravel=0 for a plain Composer project (skips database checks), and
- * --no-writes against a real database (skips the rollback check, which
- * creates and drops a probe table).
+ * --no-writes against a real project (skips the rollback checks, which create
+ * and drop a probe table, and the reload checks, which add and remove a probe
+ * file in config/).
  */
 
 $options = getopt('', ['base-path:', 'command:', 'worker:', 'laravel:', 'no-writes']);
@@ -145,7 +146,7 @@ function printed(array $frames): string { return implode('', array_column(ofType
 $worker = new Worker($command);
 $ready = $worker->ready;
 echo "Worker: PHP {$ready['php']}, " . ($ready['laravel'] ? "Laravel {$ready['laravel']}" : $ready['framework'] ?? '?') . ", PsySH " . ($ready['psysh'] ?? '?') . "\n";
-check('handshake reports protocol 2', ($ready['protocol'] ?? null) === 2, $ready);
+check('handshake reports protocol 3', ($ready['protocol'] ?? null) === 3, $ready);
 $fork = (bool) ($ready['capabilities']['fork'] ?? false);
 check('parser available', (bool) ($ready['capabilities']['parser'] ?? false), $ready);
 $nonce = $ready['nonce'] ?? null;
@@ -241,6 +242,17 @@ if ($fork) {
     $error = ofType($fatal, 'error')[0] ?? [];
     check('a fatal error in a run is reported, not fatal to the worker', ! result($fatal)['ok'] && str_contains($error['message'] ?? '', 'memory'), $fatal);
     check('fatal error points at the right line', ($error['line'] ?? null) === 2, $error);
+
+    // The app's own shutdown handler can end a dying process with exit(1), as
+    // Laravel does when it fails to report the error. That is still a crash.
+    $masked = $worker->run("ini_set('log_errors', '0');\nregister_shutdown_function(fn () => exit(1));\n" . $exhaust);
+    check(
+        'a fatal error is reported even when the app hides it behind an exit code',
+        ! result($masked)['ok'] && str_contains(ofType($masked, 'error')[0]['message'] ?? '', 'Allowed memory size') && (ofType($masked, 'error')[0]['line'] ?? null) === 4,
+        $masked,
+    );
+    $late = $worker->run("register_shutdown_function(function () { throw new RuntimeException('too late'); });\neval('exit(0);');");
+    check('an exception nothing could catch fails the run', ! result($late)['ok'] && str_contains(ofType($late, 'error')[0]['message'] ?? '', 'RuntimeException: too late'), $late);
 
     $id = 'cancel-me';
     $started = microtime(true);
@@ -438,6 +450,33 @@ PHP);
         $rolled = $worker->run("DB::table('opentinker_probe')->insertGetId([]);\nDB::table('opentinker_probe')->count();", ['rollback' => true]);
         $after = ofType($worker->run("DB::table('opentinker_probe')->count();"), 'value')[0]['short'] ?? 'y';
         check('rollback mode undoes database writes', result($rolled)['rolledBack'] === true && $before === $after, [$before, $after, result($rolled)]);
+
+        // The run says what rolling back undid, per statement and in total.
+        $counted = $worker->run(<<<'PHP'
+<?php
+DB::table('opentinker_probe')->insert([['id' => 9001], ['id' => 9002], ['id' => 9003]]);
+DB::table('opentinker_probe')->where('id', '>', 9001)->update(['id' => DB::raw('id + 100')]);
+DB::table('opentinker_probe')->where('id', 9001)->delete();
+DB::table('opentinker_probe')->where('id', 1234567)->delete();
+try { DB::transaction(function () { DB::table('opentinker_probe')->insert(['id' => 9009]); throw new Exception('undone by the run itself'); }); } catch (Exception) {}
+DB::select('select * from opentinker_probe');
+PHP, ['rollback' => true]);
+        check(
+            'rollback mode counts the rows it undid',
+            result($counted)['rolledBack'] === true && (result($counted)['changes'] ?? null) === [['table' => 'opentinker_probe', 'inserted' => 3, 'updated' => 2, 'deleted' => 1]]
+                && ! isset(result($counted)['uncountedWrites'])
+                && array_map(fn (array $statement) => $statement['changes'][0] ?? null, ofType($counted, 'statement')) === [
+                    ['table' => 'opentinker_probe', 'inserted' => 3], ['table' => 'opentinker_probe', 'updated' => 2], ['table' => 'opentinker_probe', 'deleted' => 1], null, null, null,
+                ],
+            $counted,
+        );
+        $unknown = $worker->run("DB::unprepared('insert into opentinker_probe (id) values (9001)');\nDB::table('opentinker_probe')->upsert([['id' => 9001]], ['id'], ['id']);", ['rollback' => true]);
+        check('writes it cannot count are reported as such, not guessed', result($unknown)['rolledBack'] === true && (result($unknown)['uncountedWrites'] ?? null) === 2 && ! isset(result($unknown)['changes']), result($unknown));
+        $plainStatement = $worker->run("get_class(DB::connection()->getPdo()->query('select 1'));", ['fresh' => false]);
+        $worker->run("DB::table('opentinker_probe')->count();", ['fresh' => false, 'rollback' => true]);
+        $afterCounting = $worker->run("get_class(DB::connection()->getPdo()->query('select 1'));", ['fresh' => false]);
+        check('a kept session gets its own statement class back', (lastOf($plainStatement, 'value')['short'] ?? null) === 'PDOStatement' && (lastOf($afterCounting, 'value')['short'] ?? null) === 'PDOStatement', $afterCounting);
+
         $committed = $worker->run("DB::table('opentinker_probe')->insertGetId([]);\nDB::commit();", ['rollback' => true]);
         $afterCommit = ofType($worker->run("DB::table('opentinker_probe')->count();"), 'value')[0]['short'] ?? 'z';
         check(
@@ -516,7 +555,7 @@ PHP;
             result($faked)['ok'] && result($faked)['faked'] === true
                 && array_map(fn (array $statement) => array_column($statement['sideEffects'] ?? [], 'kind'), $statements) === [['mail'], ['notification'], ['job'], ['http']]
                 && str_contains($summaries, '"Hi Ada" to ada@example.com')
-                && str_contains($summaries, 'to grace@example.com via mail')
+                && str_contains($summaries, 'Illuminate\\Notifications\\Notification@anonymous to grace@example.com via mail')
                 && str_contains($summaries, 'Closure job')
                 && str_contains($summaries, 'POST https://opentinker.invalid/charges')
                 && str_contains($effects[0]['html'] ?? '', 'Hello Ada')
@@ -575,6 +614,48 @@ PHP;
     $urlAfter = lastOf($urlWorker->run($transports, ['fresh' => false]), 'value')['short'] ?? 'y';
     check('the mail configuration is back as it was after a run with fakes', str_contains($urlBefore, 'EsmtpTransport') && str_contains($urlBefore, '127.0.0.1') && $urlBefore === $urlAfter, [$urlBefore, $urlAfter]);
     $urlWorker->close();
+}
+
+if ($laravel && $writes && isset($options['base-path'])) {
+    // The app boots once, so the extension asks what changed since and boots
+    // again when something did. A probe file in config/ is loaded on every boot.
+    $probeFile = $options['base-path'] . '/config/opentinker_probe.php';
+    $write = fn (string $value) => file_put_contents($probeFile, "<?php return ['value' => '{$value}'];");
+    $changes = fn (Worker $worker, array $before = []): array => result($worker->request('changes', ['before' => $before]));
+    register_shutdown_function(fn () => @unlink($probeFile));
+
+    check('nothing has changed right after a boot', ($changes($worker)['files'] ?? null) === [], $changes($worker));
+    $write('one');
+    check('a new config file is noticed', ($changes($worker)['files'] ?? null) === ['config/opentinker_probe.php'], $changes($worker));
+
+    touch($probeFile, time() - 60);
+    $watcher = new Worker($command);
+    $value = fn (Worker $worker): string => lastOf($worker->run("config('opentinker_probe.value');"), 'value')['short'] ?? '?';
+    check('a settled file does not count as changed', ($changes($watcher)['files'] ?? null) === [] && $value($watcher) === 'one', $changes($watcher));
+    touch($probeFile);
+    check('saving a file without changing it is not a change', ($changes($watcher)['files'] ?? null) === [], $changes($watcher));
+    $write('two');
+    $changed = $changes($watcher);
+    check('an edit to a file loaded on boot is noticed', ($changed['files'] ?? null) === ['config/opentinker_probe.php'] && $value($watcher) === 'one', $changed);
+
+    // The worker that replaces it cannot tell from the file's time alone
+    // whether it read the old or the new version; the hashes settle that.
+    $replacement = new Worker($command);
+    $settled = $changes($replacement, $changed['hashes'] ?? []);
+    check('a boot right after an edit is not repeated', ($settled['files'] ?? null) === [] && $value($replacement) === 'two', [$changed, $settled]);
+
+    $keptWarm = $replacement->run('$kept = 1;', ['fresh' => false]);
+    $write('three');
+    $keptStale = $replacement->run("\$kept . config('opentinker_probe.value');", ['fresh' => false]);
+    check(
+        'a kept session says which files it still has the old version of',
+        ofType($keptWarm, 'stale') === [] && (ofType($keptStale, 'stale')[0]['files'] ?? null) === ['config/opentinker_probe.php'] && (lastOf($keptStale, 'value')['short'] ?? null) === '1two',
+        $keptStale,
+    );
+    unlink($probeFile);
+    check('a deleted file is noticed', ($changes($watcher)['files'] ?? null) === ['config/opentinker_probe.php'], $changes($watcher));
+    $watcher->close();
+    $replacement->close();
 }
 
 if (! $laravel) {

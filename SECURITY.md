@@ -18,13 +18,16 @@ In scope, for example:
 
 - running code without an explicit user action, or in an untrusted workspace;
 - the production guard failing to ask before a run that it should catch;
+- an AI agent running code in a project nobody connected, on a remote, production or
+  staging target, or with rollback or fakes off;
 - the results panel executing script from app data (dumps, previews, errors);
 - SSH host key checking being bypassed, or the worker upload being writable by other
   users;
 - run history or kept results leaking outside the workspace's storage.
 
 Out of scope: code you run yourself doing what it says, and the behaviour of your own
-application, Docker, SSH or PHP.
+application, Docker, SSH or PHP. The list of code refused to AI agents guards against
+mistakes and is not a sandbox, so ways around it are ordinary bugs: please open an issue.
 
 ## Supported versions
 

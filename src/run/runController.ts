@@ -18,6 +18,26 @@ import { productionPrompt, type ConfirmPolicy } from './guard';
 
 export type RunState = 'idle' | 'starting' | 'running' | 'stopping';
 
+/** What a starting run is waiting for. */
+export type RunPhase = 'booting' | 'reloading' | 'confirming';
+
+/** What the user should know before a run on production. */
+export interface ProductionCheck {
+    target: Target;
+    environment: string;
+    /** What the code looks like it will do. */
+    writes: string[];
+    /** Calls into code OpenTinker cannot see, such as "BillingService::chargeAll()". */
+    opaque: string[];
+    rollback: boolean;
+    fake: boolean;
+    /** Whether the target has a database whose changes can be rolled back. */
+    canRollBack: boolean;
+}
+
+/** Run as asked, or run this once with rollback on. */
+export type ProductionChoice = 'run' | 'rollback';
+
 export interface RunRequest {
     code: string;
     mode: ExecutionMode;
@@ -32,6 +52,10 @@ export interface RunRequest {
     contextSource?: string;
     /** Run on this target instead of the file's or active target. */
     target?: Target;
+    /** Override the rollback switch for this run. */
+    rollback?: boolean;
+    /** Override the fakes switch for this run. */
+    fake?: boolean;
     /** Effects the code text cannot show (calling a method), for the production guard. */
     effects?: string[];
 }
@@ -52,8 +76,8 @@ export interface RunHost {
     createTransport(target: Target): Promise<Transport>;
     /** Throws if an imported target's source changed since it was saved. */
     validateTarget(target: Target): Promise<void>;
-    /** Asks before running on production; resolves false to cancel. */
-    confirmProduction(target: Target, environment: string, writes: string[]): Promise<boolean>;
+    /** Asks before running on production; resolves undefined to cancel. */
+    confirmProduction(check: ProductionCheck): Promise<ProductionChoice | undefined>;
     targetFor(key: string): Target | undefined;
     previousSignatures(key: string): Record<string, string> | undefined;
     log(line: string): void;
@@ -110,6 +134,8 @@ export class RunController {
     private disposed = false;
     private cancelRequested = false;
     private runCount = 0;
+    private phaseValue?: RunPhase;
+    private pendingValue?: RunRequest;
     private readonly sessions = new Map<string, TinkerSession>();
     /** Sessions being created, so two first users of a target share one worker. */
     private readonly creating = new Map<string, Promise<TinkerSession>>();
@@ -139,6 +165,16 @@ export class RunController {
         return this.active;
     }
 
+    /** What the starting run is waiting for, if it is starting. */
+    get phase(): RunPhase | undefined {
+        return this.stateValue === 'starting' ? this.phaseValue : undefined;
+    }
+
+    /** The run that was asked for but has not begun yet. */
+    get pending(): RunRequest | undefined {
+        return this.stateValue === 'starting' ? this.pendingValue : undefined;
+    }
+
     /** Counts runs, so a late "Stop" can tell whether its run is still the current one. */
     get sequence(): number {
         return this.runCount;
@@ -165,6 +201,8 @@ export class RunController {
         const settings = this.host.settings();
         this.cancelRequested = false;
         this.runCount++;
+        this.pendingValue = request;
+        this.phaseValue = 'booting';
         this.setState('starting');
 
         // Stop can arrive at any await below; nothing may run after it.
@@ -176,6 +214,9 @@ export class RunController {
 
         let session: TinkerSession;
         let imports: string[];
+        let reloaded: string[] = [];
+        let rollback = request.rollback ?? settings.rollback;
+        const fake = request.fake ?? settings.fake;
         try {
             await this.host.validateTarget(target);
             if (cancelled()) return undefined;
@@ -185,9 +226,16 @@ export class RunController {
             await session.ensureStarted();
             if (cancelled()) return undefined;
 
+            // The app booted once, maybe long ago. Boot it again if anything it
+            // loaded has changed, unless that would lose a session's variables.
+            // Before the production check: an edited .env can change APP_ENV.
+            if (settings.sessionMode === 'fresh' || !session.hasKeptSession) {
+                reloaded = await this.reload(session);
+                if (cancelled()) return undefined;
+            }
+
             // Never let a run send real mail because the fakes silently weren't there.
-            if (settings.fake && !session.capabilities.fakes)
-                throw new FakesUnavailableError(target);
+            if (fake && !session.capabilities.fakes) throw new FakesUnavailableError(target);
 
             const environment = this.environment(target);
             if (isGuarded(target, environment)) {
@@ -196,12 +244,22 @@ export class RunController {
                     settings.confirmPolicy,
                     request.effects,
                 );
-                if (
-                    prompt &&
-                    !(await this.host.confirmProduction(target, environment, prompt.writes))
-                ) {
-                    this.setState('idle');
-                    return undefined;
+                if (prompt) {
+                    this.setPhase('confirming');
+                    const choice = await this.host.confirmProduction({
+                        target,
+                        environment,
+                        ...prompt,
+                        rollback,
+                        fake,
+                        canRollBack: session.capabilities.database,
+                    });
+                    if (!choice) {
+                        this.setState('idle');
+                        return undefined;
+                    }
+                    if (choice === 'rollback') rollback = true;
+                    this.setPhase('booting');
                 }
                 if (cancelled()) return undefined;
             }
@@ -245,8 +303,9 @@ export class RunController {
             targetId: target.id,
             environment: this.environment(target),
             sessionMode: settings.sessionMode,
-            rollback: settings.rollback,
-            fake: settings.fake,
+            rollback,
+            fake,
+            ...(reloaded.length ? { reloaded } : {}),
             at: Date.now(),
             ms: 0,
             ok: false,
@@ -285,8 +344,8 @@ export class RunController {
                 mode: request.mode,
                 imports,
                 fresh: settings.sessionMode === 'fresh',
-                rollback: settings.rollback,
-                fake: settings.fake,
+                rollback,
+                fake,
             });
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -329,8 +388,15 @@ export class RunController {
         }
     }
 
-    /** Clears the kept session. Instant when the worker can fork; otherwise restarts it. */
+    /** Boots the app again, with nothing left of earlier runs. */
     async restartSession(target: Target | undefined): Promise<void> {
+        if (this.stateValue !== 'idle') throw new Error('Stop the current run first.');
+        const session = target && this.sessions.get(target.id);
+        if (session) await session.restart();
+    }
+
+    /** Clears the kept session's variables. Instant when the worker can fork. */
+    async clearVariables(target: Target | undefined): Promise<void> {
         if (this.stateValue !== 'idle') throw new Error('Stop the current run first.');
         const session = target && this.sessions.get(target.id);
         if (!session) return;
@@ -352,6 +418,13 @@ export class RunController {
         await this.host.validateTarget(target);
         const session = await this.session(target);
         await session.ensureStarted();
+        return session;
+    }
+
+    /** Like sessionFor(), but with the project's code as it is on disk now. */
+    async currentSessionFor(target: Target): Promise<TinkerSession> {
+        const session = await this.sessionFor(target);
+        if (this.stateValue === 'idle' && !session.hasKeptSession) await this.reload(session);
         return session;
     }
 
@@ -390,6 +463,23 @@ export class RunController {
         this.sessions.clear();
         // A session still being created is disposed as soon as it exists.
         this.disposed = true;
+    }
+
+    /** Boots the app again if files it loaded have changed; returns those files. */
+    private async reload(session: TinkerSession): Promise<string[]> {
+        try {
+            return await session.reloadIfChanged((files) => {
+                this.host.log(`reloading: ${files.join(', ')} changed`);
+                this.setPhase('reloading');
+            });
+        } catch (error) {
+            if (this.cancelRequested || this.disposed) throw error;
+            // No answer: the connection or the container went away since the
+            // last run. A new worker has the current code either way.
+            this.host.log(`reloading: ${error instanceof Error ? error.message : String(error)}`);
+            await session.restart();
+            return [];
+        }
     }
 
     private async session(target: Target): Promise<TinkerSession> {
@@ -523,9 +613,19 @@ export class RunController {
         return finished;
     }
 
+    private setPhase(phase: RunPhase): void {
+        if (this.stateValue !== 'starting' || this.phaseValue === phase) return;
+        this.phaseValue = phase;
+        this.onDidChangeState.fire(this.stateValue);
+    }
+
     private setState(state: RunState): void {
         if (this.stateValue === state) return;
         this.stateValue = state;
+        if (state !== 'starting') {
+            this.phaseValue = undefined;
+            this.pendingValue = undefined;
+        }
         if (state === 'idle') for (const id of [...this.stale]) this.invalidate(id);
         this.onDidChangeState.fire(state);
     }

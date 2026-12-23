@@ -66,9 +66,12 @@ export function runCommand(
             stderr = (stderr + chunk.toString()).slice(-8192);
         });
         child.on('error', (error) => finish(error));
-        child.stdin?.on('error', (error) => finish(error));
+        // The command ended without reading its input. Why is on its standard
+        // error ("Host key verification failed"), so wait for that.
+        let inputError: Error | undefined;
+        child.stdin?.on('error', (error) => (inputError = error));
         child.on('close', (code) => {
-            if (code === 0) finish();
+            if (code === 0) finish(inputError);
             else
                 finish(
                     new Error(stderr.trim() || `${command} ${args.join(' ')} exited with ${code}`),

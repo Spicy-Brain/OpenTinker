@@ -15,4 +15,5 @@ $user->posts->count() //?               // end a line with //? to see its value 
 ```
 
 **Every run starts fresh.** Laravel boots once and each run forks from it, so nothing
-leaks between runs. Switch to **Keep session** in the status bar for a REPL.
+leaks between runs. If you change code it loaded while booting, it boots again first.
+Turn on **Keep variables** in the results panel for a REPL.
