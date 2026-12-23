@@ -2,40 +2,52 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { requiredParameterCount, type CallableTarget } from '../run/callable';
 import type { Target } from '../targets/target';
+import { runOptionsLabel, shortcut } from './statusBar';
 
 export interface LensContext {
     isScratch(uri: vscode.Uri): boolean;
     targetFor(uri: vscode.Uri): Target | undefined;
     hasOwnTarget(uri: vscode.Uri): boolean;
     environment(target: Target): string;
-    sessionMode(): 'fresh' | 'keep';
-    rollback(): boolean;
-    fake(): boolean;
+    options(): { sessionMode: 'fresh' | 'keep'; rollback: boolean; fake: boolean };
     /** Show "Run method" / "Run function". */
     runMethods(): boolean;
     /** Show "Tinker this model". */
     tinkerModel(): boolean;
 }
 
+/** Longer than VS Code waits before it asks for lenses again. */
+const RETRY_MS = 500;
+
 const MODEL_PARENT =
     /\bextends\s+\\?([\w\\]*\\)?(Model|Authenticatable|User|Pivot|MorphPivot|\w+Model)\b/;
 
 /**
- * Scratch files get a control strip on line 1 (run, target, session mode,
- * rollback); PHP functions and methods get "Run"; Eloquent models get
+ * Scratch files get a control strip on line 1 (run, where, how); PHP functions and methods get "Run"; Eloquent models get
  * "Tinker this model".
  */
 export class OpenTinkerCodeLens implements vscode.CodeLensProvider {
     private readonly changed = new vscode.EventEmitter<void>();
     readonly onDidChangeCodeLenses = this.changed.event;
 
+    private retry?: ReturnType<typeof setTimeout>;
+
     constructor(private readonly context: LensContext) {}
 
+    /**
+     * VS Code forgets a refresh it has not acted on when the editor loses
+     * focus. The production prompt takes it just as the environment becomes
+     * known, which left "local" above the code until the prompt was closed. So
+     * ask once more if nothing came of it.
+     */
     refresh(): void {
+        clearTimeout(this.retry);
+        this.retry = setTimeout(() => this.changed.fire(), RETRY_MS);
         this.changed.fire();
     }
 
     async provideCodeLenses(document: vscode.TextDocument): Promise<vscode.CodeLens[]> {
+        clearTimeout(this.retry);
         const lenses: vscode.CodeLens[] = [];
         const top = new vscode.Range(0, 0, 0, 0);
 
@@ -46,7 +58,7 @@ export class OpenTinkerCodeLens implements vscode.CodeLensProvider {
                 new vscode.CodeLens(top, {
                     title: `$(play) Run Scratch File (${process.platform === 'darwin' ? '⌘↵' : 'Ctrl+Enter'})`,
                     command: 'opentinker.runFile',
-                    tooltip: 'Run this scratch file (Ctrl/Cmd+Enter)',
+                    tooltip: `Run this scratch file (${shortcut('Enter')})`,
                 }),
                 new vscode.CodeLens(top, {
                     title: target
@@ -57,27 +69,9 @@ export class OpenTinkerCodeLens implements vscode.CodeLensProvider {
                     tooltip: 'Choose where this scratch file runs',
                 }),
                 new vscode.CodeLens(top, {
-                    title:
-                        this.context.sessionMode() === 'fresh'
-                            ? '$(refresh) Fresh session'
-                            : '$(history) Keep session',
-                    command: 'opentinker.toggleSessionMode',
-                    tooltip: 'Fresh: every run starts clean. Keep: variables carry over.',
-                }),
-                new vscode.CodeLens(top, {
-                    title: this.context.rollback()
-                        ? '$(shield) Rollback on'
-                        : '$(circle-slash) Rollback off',
-                    command: 'opentinker.toggleRollback',
-                    tooltip: 'Roll back database changes after each run',
-                }),
-                new vscode.CodeLens(top, {
-                    title: this.context.fake()
-                        ? '$(debug-disconnect) Fakes on'
-                        : '$(circle-slash) Fakes off',
-                    command: 'opentinker.toggleFakes',
-                    tooltip:
-                        'Fake mail, notifications, jobs and HTTP calls, and show what they would have sent',
+                    title: runOptionsLabel(this.context.options()),
+                    command: 'opentinker.runOptions',
+                    tooltip: 'Keep variables, roll back the database, fake side effects',
                 }),
             );
         }

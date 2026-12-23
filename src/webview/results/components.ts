@@ -1,4 +1,4 @@
-import type { PanelMessage, RunView } from '../../shared/panelMessages';
+import type { PanelAction, PanelMessage, RunView } from '../../shared/panelMessages';
 import type {
     DumpFrame,
     ErrorFrame,
@@ -13,21 +13,66 @@ import type {
     ValueFrame,
 } from '../../shared/protocol';
 import { button, h, shortClass } from './dom';
-import { formatMs, sourceLine, toCsv, toMarkdown } from './model';
+import { icon } from './icons';
+import { menuButton } from './menu';
+import {
+    formatMs,
+    isNumeric,
+    sideEffectName,
+    sideEffectText,
+    sortedRows,
+    sourceLine,
+    toCsv,
+    toMarkdown,
+    type Outcome,
+} from './model';
 
 export interface Ctx {
     post(message: PanelMessage): void;
     run(): RunView | null;
 }
 
+const DUMP_TAGS = new Set(['PRE', 'SPAN', 'SAMP', 'ABBR', 'A', 'CODE']);
+const DUMP_ATTRIBUTES = new Set(['class', 'title', 'data-depth', 'data-indent-pad']);
+
+/**
+ * Copies VarDumper's markup into `target`, keeping only the elements and
+ * attributes a dump uses. Anything else (images, styles, links out) becomes
+ * its text: the HTML crosses a process boundary, so it is not trusted.
+ */
+function copyDump(source: Node, target: Node): void {
+    for (const node of source.childNodes) {
+        if (node.nodeType === 3) {
+            target.appendChild(document.createTextNode(node.textContent ?? ''));
+            continue;
+        }
+        if (node.nodeType !== 1) continue;
+        const element = node as Element;
+        const tag = element.tagName.toUpperCase();
+        if (tag === 'SCRIPT' || tag === 'STYLE') continue;
+        if (!DUMP_TAGS.has(tag)) {
+            copyDump(element, target);
+            continue;
+        }
+        const copy = document.createElement(tag.toLowerCase());
+        for (const { name, value } of element.attributes) {
+            if (DUMP_ATTRIBUTES.has(name)) copy.setAttribute(name, value);
+        }
+        target.appendChild(copy);
+        copyDump(element, copy);
+    }
+}
+
 /**
  * VarDumper HTML without its bundled script: add our own expand/collapse
- * toggles to each nested level. The HTML comes from VarDumper, which escapes
- * every dumped value.
+ * toggles to each nested level.
  */
 export function dumpView(html: string): HTMLElement {
     const container = h('div', { class: 'dump' });
-    container.innerHTML = html;
+    // A template's content is inert: nothing in it loads or runs while parsed.
+    const template = document.createElement('template');
+    template.innerHTML = html.trimEnd();
+    copyDump(template.content, container);
     for (const samp of container.querySelectorAll<HTMLElement>('samp[data-depth]')) {
         const collapsed = samp.classList.contains('sf-dump-compact');
         const toggle = h('button', {
@@ -57,70 +102,54 @@ export interface CopyOption {
     save?: string;
 }
 
-const menus = new Set<{ wrap: HTMLElement; menu: HTMLElement }>();
-let menuListener = false;
-
-function trackMenu(wrap: HTMLElement, menu: HTMLElement): void {
-    menus.add({ wrap, menu });
-    if (menuListener) return;
-    menuListener = true;
-    document.addEventListener('click', (event) => {
-        for (const item of menus) {
-            if (!item.wrap.isConnected) menus.delete(item);
-            else if (!item.wrap.contains(event.target as Node)) item.menu.hidden = true;
-        }
-    });
+/** A "Copy" button, or a menu when there are several formats. */
+export function copyMenu(ctx: Ctx, options: CopyOption[]): HTMLElement {
+    const run = (option: CopyOption): void =>
+        ctx.post(
+            option.save
+                ? { kind: 'save', filename: option.save, content: option.value() }
+                : { kind: 'copy', text: option.value() },
+        );
+    const [only] = options;
+    if (only && options.length === 1)
+        return h(
+            'span',
+            { class: 'copy-menu' },
+            button('Copy', () => run(only), {
+                class: 'link-button copy-button',
+                title: `Copy ${only.label}`,
+            }),
+        );
+    return menuButton(
+        'Copy',
+        'Copy this value',
+        options.map((option) => ({ label: option.label, run: () => run(option) })),
+    );
 }
 
-/** A small "Copy ▾" menu offering several formats. */
-export function copyMenu(ctx: Ctx, options: CopyOption[]): HTMLElement {
-    const wrap = h('span', { class: 'copy-menu' });
-    const menu = h('div', { class: 'menu', attrs: { role: 'menu' } });
-    menu.hidden = true;
-    const trigger = button(
-        options.length > 1 ? 'Copy ▾' : `Copy ${options[0]?.label.toLowerCase() ?? ''}`.trim(),
-        () => {
-            if (options.length === 1) {
-                const [only] = options;
-                if (only) ctx.post({ kind: 'copy', text: only.value() });
-                return;
-            }
-            setOpen(menu.hidden);
-        },
-        { title: 'Copy this value' },
+/** What the run left behind or held back: rolled back rows, faked mail, old code. */
+export function outcomeView(outcome: Outcome, act: (action: PanelAction) => void): HTMLElement {
+    const { action, lines } = outcome;
+    return h(
+        'div',
+        { class: `outcome-item ${outcome.tone}` },
+        icon(outcome.icon),
+        h(
+            'div',
+            { class: 'outcome-text' },
+            h('strong', { text: outcome.title }),
+            outcome.detail ? h('span', { class: 'muted', text: outcome.detail }) : null,
+            lines?.length
+                ? h('ul', { class: 'outcome-lines' }, ...lines.map((text) => h('li', { text })))
+                : null,
+        ),
+        action
+            ? button(action.label, () => act(action.action), {
+                  class: 'tool',
+                  title: action.title,
+              })
+            : null,
     );
-    const setOpen = (open: boolean): void => {
-        menu.hidden = !open;
-        trigger.setAttribute('aria-expanded', String(open));
-        if (open) (menu.firstElementChild as HTMLElement | null)?.focus();
-    };
-    for (const option of options) {
-        const item = button(
-            option.label,
-            () => {
-                setOpen(false);
-                if (option.save)
-                    ctx.post({ kind: 'save', filename: option.save, content: option.value() });
-                else ctx.post({ kind: 'copy', text: option.value() });
-            },
-            { class: 'menu-item' },
-        );
-        item.setAttribute('role', 'menuitem');
-        menu.append(item);
-    }
-    if (options.length > 1) {
-        trigger.setAttribute('aria-haspopup', 'menu');
-        trigger.setAttribute('aria-expanded', 'false');
-    }
-    menu.addEventListener('keydown', (event) => {
-        if (event.key !== 'Escape') return;
-        event.stopPropagation();
-        setOpen(false);
-        trigger.focus();
-    });
-    wrap.append(trigger, menu);
-    trackMenu(wrap, menu);
-    return wrap;
 }
 
 /** A dumped or returned value, with switchable views and copy formats. */
@@ -202,14 +231,7 @@ export function valueView(ctx: Ctx, frame: DumpFrame | ValueFrame): HTMLElement 
         section.classList.add('single');
         section.append(...(prefix ? [prefix] : []), body, copyMenu(ctx, copyOptions));
     } else {
-        const bar = h(
-            'div',
-            { class: 'value-bar' },
-            prefix,
-            tabs,
-            h('span', { class: 'spacer' }),
-            copyMenu(ctx, copyOptions),
-        );
+        const bar = h('div', { class: 'value-bar' }, tabs, copyMenu(ctx, copyOptions));
         section.append(bar, body);
     }
     show(views[0]?.name ?? 'Dump');
@@ -288,45 +310,107 @@ export function modelView(model: ModelCard): HTMLElement {
     return card;
 }
 
-export function tableView(table: TableValue): HTMLElement {
-    const wrap = h('div', { class: 'table-view' });
-    const filter = h('input', {
-        class: 'filter',
-        attrs: { type: 'search', placeholder: 'Filter rows…', 'aria-label': 'Filter table rows' },
-    });
-    const head = h(
-        'tr',
-        {},
-        ...table.columns.map((column) => h('th', { text: column, attrs: { scope: 'col' } })),
+/** A short list needs no filter box. */
+const FILTER_FROM = 10;
+
+/** Cells longer than this are cut off with an ellipsis until they are clicked. */
+const LONG_CELL = 40;
+
+function longCell(text: string): HTMLButtonElement {
+    const cell = button(
+        text,
+        () =>
+            cell.setAttribute(
+                'aria-expanded',
+                String(cell.getAttribute('aria-expanded') !== 'true'),
+            ),
+        { class: 'long-cell', title: text },
     );
-    const body = h('tbody');
-    for (const row of table.rows)
-        body.append(h('tr', {}, ...row.map((cell) => h('td', { text: cell }))));
-    filter.addEventListener('input', () => {
-        const term = filter.value.toLowerCase();
-        for (const row of body.rows)
-            row.hidden = !!term && !row.textContent?.toLowerCase().includes(term);
-    });
-    wrap.append(
-        h(
-            'div',
-            { class: 'table-tools' },
-            filter,
-            h('span', {
-                class: 'muted',
-                text: `${table.rows.length} rows${table.truncated ? ' (first 500)' : ''} · ${table.columns.length} columns`,
-            }),
-        ),
-        h(
-            'div',
-            { class: 'table-scroll' },
-            h('table', { class: 'grid' }, h('thead', {}, head), body),
-        ),
-    );
-    return wrap;
+    cell.setAttribute('aria-expanded', 'false');
+    return cell;
 }
 
-const REMOTE_IMAGE = /(?:src|srcset|background)\s*=\s*["']?\s*https:|url\(\s*["']?\s*https:/i;
+export function tableView(table: TableValue): HTMLElement {
+    const rows = table.rows.map(() => h('tr'));
+    const body = h('tbody', {}, ...rows);
+    const headers = table.columns.map((column, index) => {
+        const numeric = isNumeric(table.rows.map((cells) => cells[index] ?? ''));
+        rows.forEach((row, at) => {
+            const cell = table.rows[at]?.[index] ?? '';
+            const kind = cell === 'null' ? 'empty' : numeric ? 'number' : '';
+            row.append(
+                cell.length > LONG_CELL
+                    ? h('td', { class: kind }, longCell(cell))
+                    : h('td', { class: kind, text: cell }),
+            );
+        });
+        return h(
+            'th',
+            { class: numeric ? 'number' : '', attrs: { scope: 'col' } },
+            button([column, icon('chevron')], () => sortBy(index), {
+                class: 'sort',
+                title: `Sort by ${column}`,
+            }),
+        );
+    });
+
+    const sortBy = (index: number): void => {
+        const header = headers[index];
+        const now = header?.getAttribute('aria-sort');
+        for (const other of headers) other.removeAttribute('aria-sort');
+        // Up, down, then back to the order the query returned.
+        if (now === 'descending') {
+            body.append(...rows);
+            return;
+        }
+        const descending = now === 'ascending';
+        header?.setAttribute('aria-sort', descending ? 'descending' : 'ascending');
+        body.append(...sortedRows(table.rows, index, descending).flatMap((row) => rows[row] ?? []));
+    };
+
+    const count = `${table.rows.length} ${table.rows.length === 1 ? 'row' : 'rows'}`;
+    const tools = h('div', { class: 'table-tools' });
+    if (table.rows.length >= FILTER_FROM) {
+        const filter = h('input', {
+            class: 'filter',
+            attrs: {
+                type: 'search',
+                placeholder: 'Filter rows…',
+                'aria-label': 'Filter table rows',
+            },
+        });
+        filter.addEventListener('input', () => {
+            const term = filter.value.toLowerCase();
+            for (const row of rows)
+                row.hidden = !!term && !row.textContent?.toLowerCase().includes(term);
+        });
+        tools.append(filter);
+    }
+    tools.append(
+        h('span', {
+            class: 'muted',
+            text: `${table.truncated ? 'First ' : ''}${count} · ${table.columns.length} ${table.columns.length === 1 ? 'column' : 'columns'}`,
+        }),
+    );
+
+    return h(
+        'div',
+        { class: 'table-view' },
+        // Focusable, so the keyboard can scroll it too.
+        h(
+            'div',
+            {
+                class: 'table-scroll',
+                attrs: { tabindex: '0', role: 'region', 'aria-label': `Table, ${count}` },
+            },
+            h('table', { class: 'grid' }, h('thead', {}, h('tr', {}, ...headers)), body),
+        ),
+        tools,
+    );
+}
+
+const REMOTE_IMAGE =
+    /(?:src|srcset|background|poster|href)\s*=\s*["']?\s*https:|url\(\s*["']?\s*https:/i;
 
 /**
  * HTML in a sandboxed frame with no scripts. Remote images stay blocked until
@@ -367,6 +451,15 @@ export function errorView(ctx: Ctx, frame: ErrorFrame | FatalFrame): HTMLElement
         return box;
     }
 
+    const copyText = [
+        `${frame.errorClass}: ${frame.message}`,
+        ...(frame.frames ?? [])
+            .filter((item) => item.file)
+            .map(
+                (item, index) =>
+                    `  at ${item.call || (index ? '{main}' : 'throw')} (${item.file}:${item.line ?? '?'})`,
+            ),
+    ].join('\n');
     const run = ctx.run();
     const line = frame.scratchLine ?? frame.line ?? null;
     box.append(
@@ -388,6 +481,7 @@ export function errorView(ctx: Ctx, frame: ErrorFrame | FatalFrame): HTMLElement
                       },
                   )
                 : null,
+            copyMenu(ctx, [{ label: 'the error and its trace', value: () => copyText }]),
         ),
         h('div', { class: 'error-message', text: frame.message }),
     );
@@ -398,13 +492,13 @@ export function errorView(ctx: Ctx, frame: ErrorFrame | FatalFrame): HTMLElement
 
     if (appFrames.length) {
         const list = h('ol', { class: 'trace' });
-        for (const item of appFrames) list.append(traceItem(ctx, item));
+        for (const item of appFrames) list.append(traceItem(ctx, item, item === frames[0]));
         box.append(list);
     }
 
     if (vendorFrames.length) {
         const list = h('ol', { class: 'trace vendor' });
-        for (const item of vendorFrames) list.append(traceItem(ctx, item));
+        for (const item of vendorFrames) list.append(traceItem(ctx, item, item === frames[0]));
         box.append(
             h(
                 'details',
@@ -417,29 +511,18 @@ export function errorView(ctx: Ctx, frame: ErrorFrame | FatalFrame): HTMLElement
         );
     }
 
-    const copyText = [
-        `${frame.errorClass}: ${frame.message}`,
-        ...frames
-            .filter((item) => item.file)
-            .map((item) => `  at ${item.call || '{main}'} (${item.file}:${item.line ?? '?'})`),
-    ].join('\n');
-    box.append(
-        h(
-            'div',
-            { class: 'error-actions' },
-            copyMenu(ctx, [{ label: 'Error', value: () => copyText }]),
-        ),
-    );
     return box;
 }
 
-function traceItem(ctx: Ctx, item: TraceFrame): HTMLElement {
+function traceItem(ctx: Ctx, item: TraceFrame, origin: boolean): HTMLElement {
     const file = item.file ?? '';
     const location = `${file.split('/').slice(-3).join('/')}${item.line ? ':' + item.line : ''}`;
     return h(
         'li',
         {},
-        h('code', { class: 'call', text: item.call || '{main}' }),
+        item.call
+            ? h('code', { class: 'call', text: item.call })
+            : h('span', { class: 'muted', text: origin ? 'thrown at' : 'called from' }),
         ' ',
         file
             ? button(location, () => ctx.post({ kind: 'openFile', file, line: item.line }), {
@@ -450,19 +533,9 @@ function traceItem(ctx: Ctx, item: TraceFrame): HTMLElement {
     );
 }
 
-const SIDE_EFFECT_NAMES: Record<SideEffect['kind'], [string, string]> = {
-    mail: ['email', 'emails'],
-    notification: ['notification', 'notifications'],
-    job: ['job', 'jobs'],
-    http: ['HTTP request', 'HTTP requests'],
-};
-
 /** What a statement would have sent, captured by fakes instead. */
 export function sideEffectsView(effects: SideEffect[]): HTMLElement | null {
     if (!effects.length) return null;
-    const counts = new Map<SideEffect['kind'], number>();
-    for (const effect of effects) counts.set(effect.kind, (counts.get(effect.kind) ?? 0) + 1);
-
     const details = h('details', { class: 'side-effects' });
     details.open = true;
     details.append(
@@ -470,7 +543,7 @@ export function sideEffectsView(effects: SideEffect[]): HTMLElement | null {
             'summary',
             {},
             h('span', { class: 'side-effects-label', text: 'Faked' }),
-            ` ${[...counts].map(([kind, count]) => `${count} ${SIDE_EFFECT_NAMES[kind][count === 1 ? 0 : 1]}`).join(' · ')}`,
+            ` ${sideEffectText(effects)}`,
         ),
     );
 
@@ -479,10 +552,7 @@ export function sideEffectsView(effects: SideEffect[]): HTMLElement | null {
         const item = h(
             'li',
             { class: `side-effect ${effect.kind}` },
-            h('span', {
-                class: 'badge',
-                text: effect.kind === 'http' ? 'HTTP' : SIDE_EFFECT_NAMES[effect.kind][0],
-            }),
+            h('span', { class: 'badge', text: sideEffectName(effect.kind) }),
             h('span', { class: 'side-effect-summary', text: effect.summary }),
         );
         const html = effect.html;
@@ -563,7 +633,7 @@ export function sqlView(
                     typeof query.time === 'number'
                         ? h('span', { text: formatMs(query.time) })
                         : null,
-                    copyMenu(ctx, [{ label: 'SQL', value: () => query.sql }]),
+                    copyMenu(ctx, [{ label: 'the SQL', value: () => query.sql }]),
                 ),
             ),
         );

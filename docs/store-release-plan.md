@@ -28,6 +28,9 @@ Done:
       and runs the end-to-end suite against the unzipped package.
 - [x] Verified locally on macOS: unit tests, worker integration (PHP 8.1, 8.4, 8.5) and
       the VS Code end-to-end suite with local PHP.
+- [x] Local PHP, `docker exec`, Docker Compose and SSH (strict host key, upload, run,
+      stop, reload) run for real against a disposable container on macOS by
+      `test/integration/transports/run.mjs`. The new CI job for it has not run yet.
 
 ## Before the first upload
 
@@ -50,8 +53,9 @@ Decisions and account steps only a maintainer can do:
 
 Runtime checks still to record (see the matrix below):
 
-- [ ] Docker Compose target on macOS or Linux (detection, run, stop, restart).
-- [ ] SSH target against a disposable host (strict host key, upload, run, stop).
+- [ ] Docker Compose detection and first run in VS Code against a real Sail project. The
+      transport itself is tested; picking the service in the editor is not.
+- [ ] Connect one real AI agent (Claude Code or Copilot) and run code through it.
 - [ ] Decide whether to advertise WSL. The README currently says "use it in a WSL
       window" and calls native Windows experimental; test a WSL window before release
       or soften that line.
@@ -60,14 +64,14 @@ Runtime checks still to record (see the matrix below):
 
 ## Runtime matrix
 
-| Runtime                        | Status                                                 |
-| ------------------------------ | ------------------------------------------------------ |
-| Local PHP, macOS               | Verified (e2e suite, 2026-09-25)                       |
-| Local PHP, Linux               | Covered by CI (integration and e2e on Ubuntu)          |
-| Docker Compose / `docker exec` | Not yet recorded                                       |
-| SSH                            | Command construction unit-tested; not yet run for real |
-| WSL window (Remote - WSL)      | Not yet tested                                         |
-| Native Windows PHP             | Experimental                                           |
+| Runtime                        | Status                                                        |
+| ------------------------------ | ------------------------------------------------------------- |
+| Local PHP, macOS               | Verified (e2e suite, 2026-09-25)                              |
+| Local PHP, Linux               | Covered by CI (integration and e2e on Ubuntu)                 |
+| Docker Compose / `docker exec` | Verified on macOS (transport test, 2026-12-23)                |
+| SSH                            | Verified on macOS against a disposable container (2026-12-23) |
+| WSL window (Remote - WSL)      | Not yet tested                                                |
+| Native Windows PHP             | Experimental                                                  |
 
 ## Building the VSIX
 

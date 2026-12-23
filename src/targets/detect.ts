@@ -37,6 +37,10 @@ export interface DetectedTarget {
     reason: string;
 }
 
+export function hasComposeFile(workspace: string): boolean {
+    return COMPOSE_FILES.some((file) => existsSync(path.join(workspace, file)));
+}
+
 interface ComposeService {
     name: string;
     running: boolean;
@@ -51,7 +55,7 @@ interface ComposeService {
 export async function detectTargets(workspace: string): Promise<DetectedTarget[]> {
     const found: DetectedTarget[] = [];
 
-    if (COMPOSE_FILES.some((file) => existsSync(path.join(workspace, file)))) {
+    if (hasComposeFile(workspace)) {
         for (const service of await composeServices(workspace)) {
             let score = service.bindCount;
             if (service.running) score += 20;
@@ -68,7 +72,7 @@ export async function detectTargets(workspace: string): Promise<DetectedTarget[]
                 },
                 running: service.running,
                 score,
-                reason: `Compose service mounting this project${service.running ? '' : ' (stopped)'}`,
+                reason: `Docker Compose service that mounts this project${service.running ? '' : ' (stopped)'}`,
             });
         }
     }

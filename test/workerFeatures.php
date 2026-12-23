@@ -12,6 +12,10 @@ $runnerClass = new ReflectionClass('OpenTinker\\Runner');
 $runner = $runnerClass->newInstanceWithoutConstructor();
 $markers = $runner->magicLines("<?php\n\$value = 1; //?\n\$text = '//?';\n");
 if ($markers !== [2 => 'value']) throw new RuntimeException('Magic comment parsing failed');
+// A comparison is not an assignment: `//?` then shows the expression, not the variable.
+if ($runner->magicLines("<?php\n\$a == 1; //?\n\$b .= 'x'; //?\n\$c === 2; //?\n") !== [2 => '', 3 => 'b', 4 => '']) {
+    throw new RuntimeException('A comparison was taken for an assignment');
+}
 
 $table = OpenTinker\Values::table([['name' => 'Ada', 'count' => 2], ['name' => 'Lin', 'count' => 3]]);
 if ($table['columns'] !== ['name', 'count'] || $table['rows'][1] !== ['Lin', '3']) {
@@ -69,6 +73,18 @@ PHP, 8);
 if ($bracketed !== ['use Second\Thing as Item;']) {
     throw new RuntimeException('Bracketed namespace imports leaked between scopes');
 }
+// "{$a}" and "${a}" open a brace with their own tokens; the depth must survive them.
+$interpolated = OpenTinker\FileImports::extract(<<<'PHP'
+<?php
+namespace App;
+use App\Models\User;
+function label($a) { return "{$a} and ${a}"; }
+use App\Models\Post;
+label(1);
+PHP, 6);
+if ($interpolated !== ['use App\Models\User;', 'use App\Models\Post;']) {
+    throw new RuntimeException('String interpolation dropped imports: ' . json_encode($interpolated));
+}
 
 
 // Re-running imports needs PsySH, which lives in the host app. Point
@@ -83,6 +99,21 @@ if (is_string($appAutoload) && $appAutoload !== '') {
     }
     if (OpenTinker\StatementSplitter::split("namespace App;\n\$a = 1;\n")['safe'] !== false) {
         throw new RuntimeException('A namespaced file was split');
+    }
+
+    // A return outside a function ends the file, so everything from its
+    // statement on runs as one piece. A return inside a function does not.
+    $guarded = OpenTinker\StatementSplitter::split("\$a = 1;\nif (! \$a) {\n    return;\n}\n\$b = 2;\n\$c = 3;\n");
+    if (array_column($guarded['statements'], 'line') !== [1, 2] || ! str_ends_with($guarded['statements'][1]['code'], '$c = 3;')) {
+        throw new RuntimeException('A top-level return did not end the split: ' . json_encode($guarded));
+    }
+    $bare = OpenTinker\StatementSplitter::split("\$a = 1;\nreturn \$a;\n\$b = 2;");
+    if (array_column($bare['statements'], 'code') !== ['$a = 1;', "return \$a;\n\$b = 2;"]) {
+        throw new RuntimeException('A bare return did not end the split: ' . json_encode($bare));
+    }
+    $inner = OpenTinker\StatementSplitter::split("\$f = function () { return 1; };\n\$g = fn () => 2;\nclass A { function b() { return 3; } }\n\$h = 4;");
+    if (count($inner['statements']) !== 4) {
+        throw new RuntimeException('A return inside a function stopped the split');
     }
 
     // A lazy collection must be shown by type: counting it would run its (here endless) source.
@@ -100,8 +131,10 @@ if (is_string($appAutoload) && $appAutoload !== '') {
     $cleaner->clean(['use Illuminate\Support\Str; use Illuminate\Support\{Arr, Collection as Coll};']);
     $rerun = "use Illuminate\\Support\\Str;\nuse Illuminate\\Support\\{Arr, Collection as Coll};\nStr::upper('x');\n";
     $kept = OpenTinker\ImportAliases::withoutKnown($cleaner, $rerun);
-    // PsySH before 0.12.22 neither tracks nor rejects re-declared imports.
-    $expected = method_exists($cleaner, 'getAliasesByTypeForNamespace') ? "Str::upper('x');" : trim($rerun);
+    // PsySH rejects re-declared imports from the release that started tracking
+    // them: by type since 0.12.22, in one flat list just before that.
+    $tracks = method_exists($cleaner, 'getAliasesByTypeForNamespace') || method_exists($cleaner, 'getAliasesForNamespace');
+    $expected = $tracks ? "Str::upper('x');" : trim($rerun);
     if (substr_count($kept, "\n") !== 3 || trim($kept) !== $expected) {
         throw new RuntimeException('Known imports were not handled on re-run');
     }
@@ -109,7 +142,49 @@ if (is_string($appAutoload) && $appAutoload !== '') {
     if (OpenTinker\ImportAliases::withoutKnown($cleaner, $changed) !== $changed) {
         throw new RuntimeException('A changed import was dropped');
     }
+    if ($tracks) {
+        // What was kept must be something PsySH accepts on the second run.
+        $cleaner->clean([$kept]);
+    }
     echo "Import re-run checks passed\n";
+
+    // Displaying a model reads raw attributes: no accessor, no $appends, and
+    // nothing hidden. toArray() would run app code, and that code may query.
+    $probe = new class(['name' => 'Ada', 'token' => 'secret']) extends Illuminate\Database\Eloquent\Model {
+        public static int $accessed = 0;
+        protected $guarded = [];
+        protected $hidden = ['token'];
+        protected $appends = ['costly'];
+        public function getCostlyAttribute() { self::$accessed++; return 'computed'; }
+        public function getNameAttribute($value) { self::$accessed++; return strtoupper($value); }
+    };
+    $table = OpenTinker\Values::table(collect([$probe, $probe]));
+    $copy = OpenTinker\Values::copyFormats(collect([$probe]));
+    $card = array_column(OpenTinker\Values::model($probe)['attributes'], null, 'name');
+    if ($table['columns'] !== ['name'] || $table['rows'][0] !== ['Ada'] || ($copy['json'] ?? '') !== "[\n    {\n        \"name\": \"Ada\"\n    }\n]"
+        || $probe::$accessed !== 0 || $card['token']['hidden'] !== true || $card['token']['value'] !== '' || $card['name']['value'] !== 'Ada') {
+        throw new RuntimeException('A model was not displayed from its raw attributes: ' . json_encode([$table, $copy, $card, $probe::$accessed]));
+    }
+    // A collection is converted item by item, so the budget stops it early.
+    $converted = 0;
+    $many = collect(array_fill(0, 5000, new class($converted) implements Illuminate\Contracts\Support\Arrayable {
+        public function __construct(private int &$count) {}
+        public function toArray() { $this->count++; return ['text' => str_repeat('y', 1000)]; }
+    }));
+    if (OpenTinker\Values::copyFormats($many) !== [] || $converted > 300) {
+        throw new RuntimeException("A large collection was converted in full before the budget applied ({$converted} items)");
+    }
+
+    // Laravel 11+ declares casts in a casts() method, merged in by the constructor.
+    $withCasts = (new ReflectionClass(get_class(new class extends Illuminate\Database\Eloquent\Model {
+        protected $casts = ['a' => 'int'];
+        protected function casts(): array { return ['meta' => 'array', 'items' => [Illuminate\Database\Eloquent\Casts\AsCollection::class, 'App\\Item']]; }
+    })))->newInstanceWithoutConstructor();
+    $casts = (new ReflectionMethod(OpenTinker\ModelHints::class, 'casts'))->invoke(null, $withCasts);
+    if (($casts['meta'] ?? null) !== 'array' || ($casts['a'] ?? null) !== 'int' || ($casts['items'] ?? null) !== 'Illuminate\\Database\\Eloquent\\Casts\\AsCollection:App\\Item') {
+        throw new RuntimeException('casts() was not read for model hints: ' . json_encode($casts));
+    }
+    echo "Model display checks passed\n";
 }
 
 $rewritten = OpenTinker\TokenRewriter::rewrite('dd($a); $c->dd(); Foo::dd(1); exit(2);');
@@ -137,6 +212,26 @@ foreach ([
 }
 if (OpenTinker\TokenRewriter::rewrite('new dd(1);') !== 'new dd(1);') {
     throw new RuntimeException('new dd() was rewritten');
+}
+// A comment between the arrow and the name does not make it the helper.
+foreach (['$c-> /* c */ dd();', "\$c->\n    // why\n    dd();", 'Foo:: /* c */ dd(1);'] as $source) {
+    if (OpenTinker\TokenRewriter::rewrite($source) !== $source) {
+        throw new RuntimeException("A method call was rewritten: {$source}");
+    }
+}
+if (! str_contains(OpenTinker\TokenRewriter::rewrite('dd /* c */ ($a);'), '\\OpenTinker\\Dd::call /* c */ ($a)')) {
+    throw new RuntimeException('dd() followed by a comment was not rewritten');
+}
+
+// Windows paths: vendor and internal frames are recognised with either separator.
+$formatter = new OpenTinker\ErrorFormatter('C:\\app', 'C:\\ot\\worker.php');
+$frame = new ReflectionMethod($formatter, 'frame');
+if ($frame->invoke($formatter, 'C:\\app\\vendor\\laravel\\framework\\src\\Foo.php', 3, 'Foo->bar', 1)['kind'] !== 'vendor'
+    || $frame->invoke($formatter, 'C:\\app\\app\\Models\\User.php', 3, 'User->x', 1)['kind'] !== 'app'
+    || $frame->invoke($formatter, 'C:\\app\\vendor\\psy\\psysh\\src\\Shell.php', 3, 'x', 1) !== null
+    || $frame->invoke($formatter, 'C:/ot/worker.php', 3, 'x', 1) !== null
+    || $frame->invoke(new OpenTinker\ErrorFormatter('/srv/app', '/tmp/worker.php'), '/srv/app/vendor/x/y.php', 3, 'x', 1)['kind'] !== 'vendor') {
+    throw new RuntimeException('Windows paths were not classified');
 }
 
 // dd() and exit end a run even from inside catch (Exception); the runner also
@@ -192,6 +287,36 @@ OpenTinker\TempDir::remove($dir);
 if (file_exists($dir) || ! file_exists("{$outside}/keep")) {
     throw new RuntimeException('Private temp dir was not removed safely');
 }
+
+// A killed worker leaves its dir behind; sweep() removes old ones that are ours
+// and unused, and nothing else.
+$parent = sys_get_temp_dir() . '/opentinker-feature-' . bin2hex(random_bytes(4));
+mkdir($parent);
+$own = OpenTinker\TempDir::create($parent);
+$stale = OpenTinker\TempDir::create($parent);
+$inUse = OpenTinker\TempDir::create($parent);
+$recent = OpenTinker\TempDir::create($parent);
+$hold = OpenTinker\TempDir::hold($inUse);
+touch("{$stale}/history");
+symlink($outside, "{$stale}/link");
+mkdir("{$parent}/opentinker-notours");
+symlink($outside, "{$parent}/opentinker-" . str_repeat('e', 16));
+foreach ([$stale, $inUse, "{$parent}/opentinker-notours"] as $old) {
+    touch($old, time() - 2 * 86400);
+}
+$swept = OpenTinker\TempDir::sweep($parent, $own);
+if ($swept !== 1 || file_exists($stale) || ! is_dir($inUse) || ! is_dir($recent) || ! is_dir("{$parent}/opentinker-notours") || ! file_exists("{$outside}/keep")) {
+    throw new RuntimeException('Stale temp dirs were not swept safely');
+}
+fclose($hold);
+touch($inUse, time() - 2 * 86400);
+if (OpenTinker\TempDir::sweep($parent, $own) !== 1 || file_exists($inUse)) {
+    throw new RuntimeException('A temp dir was kept after its worker let go of it');
+}
+unlink("{$parent}/opentinker-" . str_repeat('e', 16));
+rmdir("{$parent}/opentinker-notours");
+OpenTinker\TempDir::remove($parent);
+
 unlink("{$outside}/keep");
 rmdir($outside);
 

@@ -11,12 +11,32 @@ import {
     type WorkerFrame,
 } from '../shared/protocol';
 import type { RunRecord } from '../state/runStore';
-import { isProduction, targetDetail, type Target } from '../targets/target';
+import { isGuarded, targetDetail, type Target } from '../targets/target';
 import { compareRuns, type StatementChange } from './compare';
 import { Emitter } from './emitter';
 import { productionPrompt, type ConfirmPolicy } from './guard';
 
 export type RunState = 'idle' | 'starting' | 'running' | 'stopping';
+
+/** What a starting run is waiting for. */
+export type RunPhase = 'booting' | 'reloading' | 'confirming';
+
+/** What the user should know before a run on production. */
+export interface ProductionCheck {
+    target: Target;
+    environment: string;
+    /** What the code looks like it will do. */
+    writes: string[];
+    /** Calls into code OpenTinker cannot see, such as "BillingService::chargeAll()". */
+    opaque: string[];
+    rollback: boolean;
+    fake: boolean;
+    /** Whether the target has a database whose changes can be rolled back. */
+    canRollBack: boolean;
+}
+
+/** Run as asked, or run this once with rollback on. */
+export type ProductionChoice = 'run' | 'rollback';
 
 export interface RunRequest {
     code: string;
@@ -32,6 +52,12 @@ export interface RunRequest {
     contextSource?: string;
     /** Run on this target instead of the file's or active target. */
     target?: Target;
+    /** Override the rollback switch for this run. */
+    rollback?: boolean;
+    /** Override the fakes switch for this run. */
+    fake?: boolean;
+    /** Effects the code text cannot show (calling a method), for the production guard. */
+    effects?: string[];
 }
 
 export interface RunSettings {
@@ -50,8 +76,8 @@ export interface RunHost {
     createTransport(target: Target): Promise<Transport>;
     /** Throws if an imported target's source changed since it was saved. */
     validateTarget(target: Target): Promise<void>;
-    /** Asks before running on production; resolves false to cancel. */
-    confirmProduction(target: Target, environment: string, writes: string[]): Promise<boolean>;
+    /** Asks before running on production; resolves undefined to cancel. */
+    confirmProduction(check: ProductionCheck): Promise<ProductionChoice | undefined>;
     targetFor(key: string): Target | undefined;
     previousSignatures(key: string): Record<string, string> | undefined;
     log(line: string): void;
@@ -105,7 +131,16 @@ export class RunController {
     private startingSession?: TinkerSession;
     private runTimer?: NodeJS.Timeout;
     private stopTimer?: NodeJS.Timeout;
+    private disposed = false;
+    private cancelRequested = false;
+    private runCount = 0;
+    private phaseValue?: RunPhase;
+    private pendingValue?: RunRequest;
     private readonly sessions = new Map<string, TinkerSession>();
+    /** Sessions being created, so two first users of a target share one worker. */
+    private readonly creating = new Map<string, Promise<TinkerSession>>();
+    /** Targets changed while their session was running; dropped when the run ends. */
+    private readonly stale = new Set<string>();
     private readonly readyInfo = new Map<string, ReadyFrame>();
 
     readonly onDidChangeState = new Emitter<RunState>();
@@ -130,6 +165,21 @@ export class RunController {
         return this.active;
     }
 
+    /** What the starting run is waiting for, if it is starting. */
+    get phase(): RunPhase | undefined {
+        return this.stateValue === 'starting' ? this.phaseValue : undefined;
+    }
+
+    /** The run that was asked for but has not begun yet. */
+    get pending(): RunRequest | undefined {
+        return this.stateValue === 'starting' ? this.pendingValue : undefined;
+    }
+
+    /** Counts runs, so a late "Stop" can tell whether its run is still the current one. */
+    get sequence(): number {
+        return this.runCount;
+    }
+
     /** What the worker reported when it last started for this target. */
     info(target: Target | undefined): ReadyFrame | undefined {
         return target ? this.readyInfo.get(target.id) : undefined;
@@ -149,49 +199,97 @@ export class RunController {
         if (!target) throw new NoTargetError();
 
         const settings = this.host.settings();
+        this.cancelRequested = false;
+        this.runCount++;
+        this.pendingValue = request;
+        this.phaseValue = 'booting';
         this.setState('starting');
 
+        // Stop can arrive at any await below; nothing may run after it.
+        const cancelled = (): boolean => {
+            if (!this.cancelRequested) return false;
+            this.setState('idle');
+            return true;
+        };
+
         let session: TinkerSession;
+        let imports: string[];
+        let reloaded: string[] = [];
+        let rollback = request.rollback ?? settings.rollback;
+        const fake = request.fake ?? settings.fake;
         try {
             await this.host.validateTarget(target);
+            if (cancelled()) return undefined;
             session = await this.session(target);
             this.startingSession = session;
+            if (cancelled()) return undefined;
             await session.ensureStarted();
+            if (cancelled()) return undefined;
+
+            // The app booted once, maybe long ago. Boot it again if anything it
+            // loaded has changed, unless that would lose a session's variables.
+            // Before the production check: an edited .env can change APP_ENV.
+            if (settings.sessionMode === 'fresh' || !session.hasKeptSession) {
+                reloaded = await this.reload(session);
+                if (cancelled()) return undefined;
+            }
 
             // Never let a run send real mail because the fakes silently weren't there.
-            if (settings.fake && !session.capabilities.fakes)
-                throw new FakesUnavailableError(target);
+            if (fake && !session.capabilities.fakes) throw new FakesUnavailableError(target);
 
             const environment = this.environment(target);
-            if (isProduction(environment) || isProduction(target.environment)) {
-                const prompt = productionPrompt(request.code, settings.confirmPolicy);
-                if (
-                    prompt &&
-                    !(await this.host.confirmProduction(target, environment, prompt.writes))
-                ) {
-                    this.setState('idle');
-                    return undefined;
+            if (isGuarded(target, environment)) {
+                const prompt = productionPrompt(
+                    request.code,
+                    settings.confirmPolicy,
+                    request.effects,
+                );
+                if (prompt) {
+                    this.setPhase('confirming');
+                    const choice = await this.host.confirmProduction({
+                        target,
+                        environment,
+                        ...prompt,
+                        rollback,
+                        fake,
+                        canRollBack: session.capabilities.database,
+                    });
+                    if (!choice) {
+                        this.setState('idle');
+                        return undefined;
+                    }
+                    if (choice === 'rollback') rollback = true;
+                    this.setPhase('booting');
                 }
+                if (cancelled()) return undefined;
             }
 
-            // Without pcntl the worker cannot fork, so a fresh run needs a fresh process.
-            if (settings.sessionMode === 'fresh' && !session.capabilities.fork) {
+            // Without pcntl the worker cannot fork, so a fresh run needs a fresh
+            // process; one that has not run anything yet already is.
+            if (
+                settings.sessionMode === 'fresh' &&
+                !session.capabilities.fork &&
+                session.hasExecuted
+            ) {
                 await session.restart();
+                if (cancelled()) return undefined;
             }
+
+            imports = request.contextSource
+                ? ((
+                      await session
+                          .imports(request.contextSource, request.sourceLine)
+                          .catch(() => undefined)
+                  )?.statements ?? [])
+                : (request.imports ?? []);
+            if (cancelled()) return undefined;
         } catch (error) {
             this.setState('idle');
+            if (this.cancelRequested) return undefined;
             throw error;
         } finally {
             this.startingSession = undefined;
         }
-
-        const imports = request.contextSource
-            ? ((
-                  await session
-                      .imports(request.contextSource, request.sourceLine)
-                      .catch(() => undefined)
-              )?.statements ?? [])
-            : (request.imports ?? []);
 
         const record: RunRecord = {
             id: randomUUID(),
@@ -205,8 +303,9 @@ export class RunController {
             targetId: target.id,
             environment: this.environment(target),
             sessionMode: settings.sessionMode,
-            rollback: settings.rollback,
-            fake: settings.fake,
+            rollback,
+            fake,
+            ...(reloaded.length ? { reloaded } : {}),
             at: Date.now(),
             ms: 0,
             ok: false,
@@ -245,8 +344,8 @@ export class RunController {
                 mode: request.mode,
                 imports,
                 fresh: settings.sessionMode === 'fresh',
-                rollback: settings.rollback,
-                fake: settings.fake,
+                rollback,
+                fake,
             });
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
@@ -272,6 +371,7 @@ export class RunController {
     /** Stops the current run. Fresh runs are cancelled; the worker stays warm. */
     stop(): void {
         if (this.stateValue === 'starting') {
+            this.cancelRequested = true;
             this.startingSession?.stop('Cancelled while starting');
             return;
         }
@@ -288,8 +388,15 @@ export class RunController {
         }
     }
 
-    /** Clears the kept session. Instant when the worker can fork; otherwise restarts it. */
+    /** Boots the app again, with nothing left of earlier runs. */
     async restartSession(target: Target | undefined): Promise<void> {
+        if (this.stateValue !== 'idle') throw new Error('Stop the current run first.');
+        const session = target && this.sessions.get(target.id);
+        if (session) await session.restart();
+    }
+
+    /** Clears the kept session's variables. Instant when the worker can fork. */
+    async clearVariables(target: Target | undefined): Promise<void> {
         if (this.stateValue !== 'idle') throw new Error('Stop the current run first.');
         const session = target && this.sessions.get(target.id);
         if (!session) return;
@@ -314,11 +421,32 @@ export class RunController {
         return session;
     }
 
+    /** Like sessionFor(), but with the project's code as it is on disk now. */
+    async currentSessionFor(target: Target): Promise<TinkerSession> {
+        const session = await this.sessionFor(target);
+        if (this.stateValue === 'idle' && !session.hasKeptSession) await this.reload(session);
+        return session;
+    }
+
+    /** A session that is already up, for background polls that must not start one. */
+    readySession(targetId: string): TinkerSession | undefined {
+        const session = this.sessions.get(targetId);
+        return session?.isReady ? session : undefined;
+    }
+
     /** Drops a target's worker after its settings change. */
     invalidate(targetId: string): void {
         const session = this.sessions.get(targetId);
         if (!session) return;
-        if (this.activeSession === session && this.stateValue !== 'idle') return;
+        const busy =
+            this.stateValue !== 'idle' &&
+            (this.activeSession === session || this.startingSession === session);
+        if (busy) {
+            // Let the run finish on the worker it started on, then drop it.
+            this.stale.add(targetId);
+            return;
+        }
+        this.stale.delete(targetId);
         session.dispose();
         this.sessions.delete(targetId);
         this.readyInfo.delete(targetId);
@@ -333,12 +461,41 @@ export class RunController {
         clearTimeout(this.stopTimer);
         for (const session of this.sessions.values()) session.dispose();
         this.sessions.clear();
+        // A session still being created is disposed as soon as it exists.
+        this.disposed = true;
+    }
+
+    /** Boots the app again if files it loaded have changed; returns those files. */
+    private async reload(session: TinkerSession): Promise<string[]> {
+        try {
+            return await session.reloadIfChanged((files) => {
+                this.host.log(`reloading: ${files.join(', ')} changed`);
+                this.setPhase('reloading');
+            });
+        } catch (error) {
+            if (this.cancelRequested || this.disposed) throw error;
+            // No answer: the connection or the container went away since the
+            // last run. A new worker has the current code either way.
+            this.host.log(`reloading: ${error instanceof Error ? error.message : String(error)}`);
+            await session.restart();
+            return [];
+        }
     }
 
     private async session(target: Target): Promise<TinkerSession> {
         const existing = this.sessions.get(target.id);
         if (existing) return existing;
+        const pending = this.creating.get(target.id);
+        if (pending) return pending;
 
+        const created = this.createSession(target).finally(() => {
+            this.creating.delete(target.id);
+        });
+        this.creating.set(target.id, created);
+        return created;
+    }
+
+    private async createSession(target: Target): Promise<TinkerSession> {
         const transport = await this.host.createTransport(target);
         this.host.log(`transport: ${transport.label}`);
         const session = new TinkerSession(transport, {
@@ -353,6 +510,10 @@ export class RunController {
                 });
             },
         });
+        if (this.disposed) {
+            session.dispose();
+            throw new Error('OpenTinker was closed');
+        }
         this.sessions.set(target.id, session);
         return session;
     }
@@ -452,9 +613,20 @@ export class RunController {
         return finished;
     }
 
+    private setPhase(phase: RunPhase): void {
+        if (this.stateValue !== 'starting' || this.phaseValue === phase) return;
+        this.phaseValue = phase;
+        this.onDidChangeState.fire(this.stateValue);
+    }
+
     private setState(state: RunState): void {
         if (this.stateValue === state) return;
         this.stateValue = state;
+        if (state !== 'starting') {
+            this.phaseValue = undefined;
+            this.pendingValue = undefined;
+        }
+        if (state === 'idle') for (const id of [...this.stale]) this.invalidate(id);
         this.onDidChangeState.fire(state);
     }
 }

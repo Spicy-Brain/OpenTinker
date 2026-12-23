@@ -59,14 +59,17 @@ final class DumpCapture
             // dump($a, $b) labels arguments 1, 2, …; only show real labels.
             $label = $label !== null && $label !== '' && ! \ctype_digit($label) ? $label : null;
 
-            $this->protocol->send([
+            $line = $this->resolveLine();
+
+            // Queries run by displaying the value are not the statement's own.
+            $this->protocol->send(SqlCollector::quietly(fn (): array => [
                 'type' => 'dump',
                 'id' => $this->protocol->requestId,
                 'html' => $this->capture($value, $label),
                 'short' => ($label !== null ? $label . ': ' : '') . Values::short($value),
                 'stmt' => $this->protocol->stmt,
-                'line' => $this->resolveLine(),
-            ] + Values::structured($value));
+                'line' => $line,
+            ] + Values::structured($value)));
         });
     }
 

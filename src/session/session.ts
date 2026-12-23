@@ -7,6 +7,7 @@ import {
     isWorkerFrame,
     stripAnsi,
     type Capabilities,
+    type ChangesFrame,
     type ExecRequest,
     type ImportsFrame,
     type LogFrame,
@@ -39,6 +40,10 @@ interface PendingRequest {
 
 const START_TIMEOUT_MS = 30000;
 const REQUEST_TIMEOUT_MS = 30000;
+/** Short, because every run waits for it: a connection that died should not take long to notice. */
+const CHANGES_TIMEOUT_MS = 10000;
+/** Files can change again while the app boots; stop chasing them after this many boots. */
+const MAX_RELOADS = 3;
 /** How long the worker gets to stop its runs after SIGTERM before it is killed. */
 const KILL_GRACE_MS = 1500;
 
@@ -55,6 +60,10 @@ export class TinkerSession {
     private ready = false;
     private disposed = false;
     private lastReady?: ReadyFrame;
+    /** Bumped by stop and restart, so a start they interrupted knows to give up. */
+    private generation = 0;
+    private executed = false;
+    private kept = false;
     private readyWaiter?: {
         resolve: () => void;
         reject: (error: Error) => void;
@@ -82,6 +91,16 @@ export class TinkerSession {
         return this.lastReady?.capabilities ?? { fork: false, parser: false, database: false };
     }
 
+    /** Whether this worker process has run code since it started. */
+    get hasExecuted(): boolean {
+        return this.executed;
+    }
+
+    /** Whether a kept session holds variables that a restart would lose. */
+    get hasKeptSession(): boolean {
+        return this.kept;
+    }
+
     nextId(prefix: string): string {
         return `${prefix}${++this.sequence}`;
     }
@@ -99,9 +118,12 @@ export class TinkerSession {
     async exec(request: Omit<ExecRequest, 'type'>): Promise<ResultFrame> {
         await this.ensureStarted();
         const settled = this.waitFor(request.id, 'result', 0);
+        this.executed = true;
+        if (!request.fresh) this.kept = true;
         this.write({ type: 'exec', ...request });
         const frame = await settled;
         if (frame.type !== 'result') throw new Error('Unexpected response to a run');
+        if (frame.sessionReset) this.kept = false;
         return frame;
     }
 
@@ -116,6 +138,34 @@ export class TinkerSession {
         const settled = this.waitFor(id, 'imports');
         this.write({ id, type: 'imports', source, line });
         return this.expect<ImportsFrame>(await settled, 'imports');
+    }
+
+    /**
+     * Starts the worker again if files it loaded while booting have changed, so
+     * the next run sees the code as it is on disk. This loses a kept session.
+     *
+     * @param onReload called with the changed files before each restart
+     * @returns the changed files, or an empty list when nothing had changed
+     */
+    async reloadIfChanged(onReload?: (files: string[]) => void): Promise<string[]> {
+        const reloaded = new Set<string>();
+        let before: Record<string, string> | undefined;
+        for (let attempt = 0; ; attempt++) {
+            const { files, hashes } = await this.changes(before);
+            if (files.length === 0 || attempt === MAX_RELOADS) return [...reloaded];
+            for (const file of files) reloaded.add(file);
+            before = hashes;
+            onReload?.(files);
+            await this.restart();
+        }
+    }
+
+    private async changes(before?: Record<string, string>): Promise<ChangesFrame> {
+        await this.ensureStarted();
+        const id = this.nextId('c');
+        const settled = this.waitFor(id, 'changes', CHANGES_TIMEOUT_MS);
+        this.write({ id, type: 'changes', before });
+        return this.expect<ChangesFrame>(await settled, 'changes');
     }
 
     async ping(): Promise<PongFrame> {
@@ -138,11 +188,13 @@ export class TinkerSession {
     async resetKeptSession(): Promise<boolean> {
         if (!this.ready) return true;
         const frame = this.expect<ResetFrame>(await this.simple('reset'), 'reset');
+        if (frame.ok) this.kept = false;
         return frame.ok;
     }
 
     /** Hard stop: kills the worker process. */
     stop(reason = 'Run stopped by user'): void {
+        this.generation++;
         this.ready = false;
         this.lastReady = undefined;
         this.kill();
@@ -153,6 +205,7 @@ export class TinkerSession {
     }
 
     async restart(): Promise<void> {
+        this.generation++;
         this.kill();
         this.child = undefined;
         this.ready = false;
@@ -202,13 +255,20 @@ export class TinkerSession {
     }
 
     private async start(): Promise<void> {
+        const generation = this.generation;
         this.events.onStatus('starting');
         await this.transport.ensureWorker();
         if (this.disposed) throw new Error('Session closed during startup');
+        // Stopped while the worker was uploading: nothing may start after that.
+        if (generation !== this.generation) throw new Error('Cancelled while starting');
 
         const child = this.transport.spawn();
         this.child = child;
+        this.executed = false;
+        this.kept = false;
         this.decoder.reset();
+        // A write to a worker that just died must end the session, not the extension host.
+        child.stdin?.on('error', (error: Error) => this.handleExit(error.message, child));
         child.stdout?.setEncoding('utf8');
         child.stdout?.on('data', (chunk: string) => {
             if (this.child === child) this.handleChunk(chunk);
@@ -259,6 +319,9 @@ export class TinkerSession {
             const frame = parsed;
 
             if (frame.type === 'ready') {
+                // Only the handshake may say what this worker is. A later
+                // "ready" line is app output and must not change the environment.
+                if (!this.readyWaiter) continue;
                 if (frame.protocol !== PROTOCOL_VERSION) {
                     this.failStart(
                         new Error(
@@ -270,13 +333,19 @@ export class TinkerSession {
                 }
                 this.ready = true;
                 this.lastReady = frame;
-                if (this.readyWaiter) {
-                    clearTimeout(this.readyWaiter.timer);
-                    this.readyWaiter.resolve();
-                    this.readyWaiter = undefined;
-                }
+                clearTimeout(this.readyWaiter.timer);
+                this.readyWaiter.resolve();
+                this.readyWaiter = undefined;
                 this.events.onFrame(frame);
                 this.events.onStatus('ready');
+                continue;
+            }
+
+            // Once the worker has named its nonce, a JSON line without it is
+            // something the app printed, however much it looks like a frame.
+            const nonce = this.lastReady?.nonce;
+            if (nonce && (frame as { nonce?: unknown }).nonce !== nonce) {
+                this.events.onFrame({ type: 'output', id: null, text: stripAnsi(line) + '\n' });
                 continue;
             }
 

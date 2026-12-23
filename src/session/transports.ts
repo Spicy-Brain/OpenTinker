@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, rename, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import type { SshEndpoint } from '../ssh/types';
-import type { Target } from '../targets/target';
+import { RUNTIME_NAME, type Target } from '../targets/target';
 import {
     buildContainerUploadCommand,
     buildContainerWorkerCommand,
@@ -33,7 +33,13 @@ export class LocalTransport implements Transport {
 
     async ensureWorker(): Promise<void> {
         await mkdir(this.context.storageDir, { recursive: true });
-        await writeFile(this.workerPath, this.context.workerSource, 'utf8');
+        // The name carries the content hash, so an existing complete file is current.
+        const size = Buffer.byteLength(this.context.workerSource);
+        if ((await stat(this.workerPath).catch(() => undefined))?.size === size) return;
+        // Write then rename: a concurrent start must never read half a worker.
+        const temporary = `${this.workerPath}.${process.pid}.${Date.now()}.tmp`;
+        await writeFile(temporary, this.context.workerSource, 'utf8');
+        await rename(temporary, this.workerPath);
     }
 
     spawn(): ChildProcess {
@@ -168,8 +174,12 @@ export function createTransport(
         case 'local':
             return new LocalTransport(context);
         case 'compose':
+            if (!RUNTIME_NAME.test(target.service))
+                throw new Error(`"${target.service}" is not a valid Compose service name.`);
             return new DockerComposeTransport(context, target.service);
         case 'docker':
+            if (!RUNTIME_NAME.test(target.container))
+                throw new Error(`"${target.container}" is not a valid container name.`);
             return new DockerExecTransport(context, target.container);
         case 'ssh':
             if (source?.authMethod === 'password') {

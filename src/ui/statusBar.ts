@@ -6,6 +6,8 @@ export interface StatusInfo {
     target: Target | undefined;
     environment: string;
     state: RunState;
+    /** A run is waiting for an answer to the production question. */
+    confirming: boolean;
     sessionMode: 'fresh' | 'keep';
     rollback: boolean;
     fake: boolean;
@@ -14,9 +16,27 @@ export interface StatusInfo {
     scratchName?: string;
 }
 
+/** The run options on one line, as the status bar and CodeLens show them. */
+export function runOptionsLabel(options: {
+    sessionMode: 'fresh' | 'keep';
+    rollback: boolean;
+    fake: boolean;
+}): string {
+    return [
+        options.sessionMode === 'fresh' ? '$(refresh) Fresh session' : '$(history) Keep variables',
+        ...(options.rollback ? ['$(shield) Rollback'] : []),
+        ...(options.fake ? ['$(debug-disconnect) Fakes'] : []),
+    ].join(' · ');
+}
+
+/** "Cmd+Alt+C" on a Mac, "Ctrl+Alt+C" elsewhere. */
+export function shortcut(keys: string): string {
+    return `${process.platform === 'darwin' ? 'Cmd' : 'Ctrl'}+${keys}`;
+}
+
 /**
- * A Run/Stop button while a scratch file is active, then two items: where code runs (click to change; red on production), and how
- * it runs (fresh or kept session, rollback), which toggles the session mode.
+ * A Run/Stop button while a scratch file is active, then two items: where code
+ * runs and how it runs. Clicking either changes it. Only production is red.
  */
 export class StatusBar implements vscode.Disposable {
     private readonly run = vscode.window.createStatusBarItem(
@@ -39,8 +59,8 @@ export class StatusBar implements vscode.Disposable {
         this.run.name = 'OpenTinker run';
         this.target.name = 'OpenTinker target';
         this.target.command = 'opentinker.selectTarget';
-        this.mode.name = 'OpenTinker session mode';
-        this.mode.command = 'opentinker.toggleSessionMode';
+        this.mode.name = 'OpenTinker run options';
+        this.mode.command = 'opentinker.runOptions';
     }
 
     update(info: StatusInfo): void {
@@ -48,7 +68,7 @@ export class StatusBar implements vscode.Disposable {
         const production =
             isProduction(environment) || (target ? isProduction(target.environment) : false);
         const icon =
-            state === 'running' || state === 'starting' || info.booting
+            !info.confirming && (state === 'running' || state === 'starting' || info.booting)
                 ? '$(loading~spin)'
                 : production
                   ? '$(warning)'
@@ -62,9 +82,13 @@ export class StatusBar implements vscode.Disposable {
             const env = environment && environment !== 'unknown' ? ` · ${environment}` : '';
             this.target.text = `${icon} ${target.name}${env}`;
             const tooltip = new vscode.MarkdownString(undefined, true);
-            tooltip.appendMarkdown(`**OpenTinker** runs code on **${target.name}**\n\n`);
-            tooltip.appendMarkdown(`${targetSummary(target)}\n\n`);
-            tooltip.appendMarkdown(`Environment: **${environment || target.environment}**`);
+            // Names and APP_ENV come from the target; appendText keeps them literal.
+            tooltip.appendMarkdown('**OpenTinker** runs code on ');
+            tooltip.appendText(target.name);
+            tooltip.appendMarkdown('\n\n');
+            tooltip.appendText(targetSummary(target));
+            tooltip.appendMarkdown('\n\nEnvironment: ');
+            tooltip.appendText(environment || target.environment);
             if (production) tooltip.appendMarkdown(' — production data');
             tooltip.appendMarkdown('\n\nClick to change target.');
             this.target.tooltip = tooltip;
@@ -73,29 +97,30 @@ export class StatusBar implements vscode.Disposable {
                 : undefined;
         }
 
-        this.mode.text =
-            (info.sessionMode === 'fresh' ? '$(refresh) Fresh' : '$(history) Keep session') +
-            (info.rollback ? ' · $(shield) Rollback' : '') +
-            (info.fake ? ' · $(debug-disconnect) Fakes' : '');
-        this.mode.tooltip =
-            (info.sessionMode === 'fresh'
-                ? 'Each run starts from a freshly booted app. Click to keep variables between runs.'
-                : 'Variables carry over between runs. Click to start fresh each run.') +
-            (info.rollback ? '\nDatabase changes are rolled back after each run.' : '') +
-            (info.fake ? '\nMail, notifications, jobs and HTTP calls are faked.' : '');
+        this.mode.text = runOptionsLabel(info);
+        this.mode.tooltip = [
+            info.sessionMode === 'fresh'
+                ? 'Every run starts from a freshly booted app.'
+                : 'Variables carry over between runs.',
+            info.rollback
+                ? 'Database changes are rolled back after each run.'
+                : 'Database changes are kept.',
+            info.fake
+                ? 'Mail, notifications, jobs and Laravel HTTP calls are faked.'
+                : 'Mail, notifications, jobs and HTTP calls are real.',
+            'Click to change.',
+        ].join('\n');
 
         const busy = state === 'running' || state === 'starting' || state === 'stopping';
         if (busy) {
             this.run.text = '$(debug-stop) Stop';
-            this.run.tooltip = 'Stop the current run (Ctrl/Cmd+Alt+C)';
+            this.run.tooltip = `Stop the current run (${shortcut('Alt+C')})`;
             this.run.command = 'opentinker.stop';
-            this.run.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
             this.run.show();
         } else if (info.scratchName) {
             this.run.text = '$(play) Run';
-            this.run.tooltip = `Run ${info.scratchName} (Ctrl/Cmd+Enter)`;
+            this.run.tooltip = `Run ${info.scratchName} (${shortcut('Enter')})`;
             this.run.command = 'opentinker.runFile';
-            this.run.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
             this.run.show();
         } else {
             this.run.hide();

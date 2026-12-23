@@ -143,7 +143,7 @@ final class ModelHints
     private static function properties(\Illuminate\Database\Eloquent\Model $model): array
     {
         $schema = \Illuminate\Support\Facades\Schema::connection($model->getConnectionName());
-        $casts = $model->getCasts();
+        $casts = self::casts($model);
         $properties = [];
 
         if (\method_exists($schema, 'getColumns')) {
@@ -158,6 +158,36 @@ final class ModelHints
         }
 
         return $properties;
+    }
+
+    /**
+     * The model's casts, including those from a Laravel 11+ casts() method.
+     * Laravel merges that method in from the constructor, which never ran for
+     * this instance, so that models with required constructor arguments or
+     * side effects in boot code still get hints.
+     *
+     * @return array<string, mixed>
+     */
+    private static function casts(\Illuminate\Database\Eloquent\Model $model): array
+    {
+        $casts = $model->getCasts();
+
+        try {
+            $declared = (fn () => \method_exists($this, 'casts') ? $this->casts() : [])->call($model);
+        } catch (Throwable) {
+            $declared = [];
+        }
+
+        foreach (\is_array($declared) ? $declared : [] as $name => $cast) {
+            // [AsCollection::class, Item::class] is the array form of 'AsCollection:Item'.
+            if (\is_array($cast) && \is_string($cast[0] ?? null)) {
+                $cast = $cast[0] . (\count($cast) > 1 ? ':' . \implode(',', \array_filter(\array_slice($cast, 1), 'is_string')) : '');
+            }
+
+            $casts[$name] = $cast;
+        }
+
+        return $casts;
     }
 
     private static function phpType(string $databaseType, mixed $cast): string

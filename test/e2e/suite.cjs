@@ -41,6 +41,12 @@ exports.run = async function run() {
 
     log(`OpenTinker end-to-end in ${workspace}`);
 
+    const settingsFile = path.join(workspace, '.vscode', 'settings.json');
+    const readSettings = () =>
+        fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile, 'utf8') : '';
+    const settingsBefore = readSettings();
+    const errors = (run) => JSON.stringify(run.frames.filter((frame) => frame.type === 'error'));
+
     let scratch;
     await step('creates a scratch file and marks it as scratch', async () => {
         await vscode.commands.executeCommand('opentinker.newScratch');
@@ -136,6 +142,40 @@ exports.run = async function run() {
         assert.equal(values(last())[0], before);
     });
 
+    await step('rollback mode says which rows it undid', async () => {
+        await vscode.commands.executeCommand('opentinker.toggleRollback');
+        await sleep(300);
+        await setText(
+            scratch,
+            "<?php\nDB::table('users')->insert(['name' => 'E2E', 'email' => 'e2e@example.com', 'password' => 'x']);\n",
+        );
+        await vscode.commands.executeCommand('opentinker.run');
+        assert.deepEqual(last().result.changes, [{ table: 'users', inserted: 1 }], errors(last()));
+        await vscode.commands.executeCommand('opentinker.toggleRollback');
+        await sleep(300);
+    });
+
+    await step('a fresh run loads files that changed since the app booted', async () => {
+        const config = path.join(workspace, 'config', 'opentinker_e2e.php');
+        const write = (value) => fs.writeFileSync(config, `<?php return ['value' => '${value}'];`);
+        try {
+            write('one');
+            await vscode.commands.executeCommand('opentinker.restartSession');
+            await setText(scratch, "<?php\nconfig('opentinker_e2e.value');\n");
+            await vscode.commands.executeCommand('opentinker.run');
+            assert.deepEqual(values(last()), ['one']);
+            write('two');
+            await vscode.commands.executeCommand('opentinker.run');
+            assert.deepEqual(values(last()), ['two']);
+            assert.deepEqual(
+                (last().record.reloaded || []).map((file) => path.basename(file)),
+                ['opentinker_e2e.php'],
+            );
+        } finally {
+            fs.rmSync(config, { force: true });
+        }
+    });
+
     await step('Stop cancels a long run quickly', async () => {
         await setText(scratch, '<?php\nsleep(20);\n');
         const started = Date.now();
@@ -220,6 +260,25 @@ exports.run = async function run() {
             (await app.snippets.list()).some((item) => item.name === 'Count users'),
             true,
         );
+    });
+
+    await step('switches never touch the project’s settings', async () => {
+        await vscode.commands.executeCommand('opentinker.toggleRollback');
+        await sleep(300);
+        assert.equal(readSettings(), settingsBefore);
+        await vscode.commands.executeCommand('opentinker.toggleRollback');
+    });
+
+    await step('Run Again on a recent run repeats that run', async () => {
+        const count = finished.length;
+        const groups = await app.sidebar.getChildren();
+        const rows = (await Promise.all(groups.map((group) => app.sidebar.getChildren(group))))
+            .flat()
+            .filter((row) => row && row.contextValue === 'run');
+        const row = rows[rows.length - 1];
+        await vscode.commands.executeCommand('opentinker.rerun', row);
+        assert.equal(finished.length, count + 1);
+        assert.equal(last().record.code, row.record.code);
     });
 
     await step('history keeps each run', async () => {

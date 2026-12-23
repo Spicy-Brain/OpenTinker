@@ -1,6 +1,8 @@
+import { posix } from 'node:path';
+import { normalizeEnvironment, type Environment } from '../shared/environment';
 import { isSshEndpoint, type SshEndpoint } from '../ssh/types';
 
-export type Environment = 'local' | 'staging' | 'production' | 'unknown';
+export { normalizeEnvironment, type Environment };
 
 interface TargetBase {
     id: string;
@@ -44,18 +46,25 @@ export type TargetKind = Target['kind'];
 
 const ENVIRONMENTS: Environment[] = ['local', 'staging', 'production', 'unknown'];
 
-export function normalizeEnvironment(value: string | undefined): Environment {
-    const lower = (value ?? '').toLowerCase();
-    if (lower === 'prod' || lower === 'production' || lower === 'live') return 'production';
-    if (lower === 'staging' || lower === 'stage' || lower === 'uat') return 'staging';
-    if (lower === 'local' || lower === 'dev' || lower === 'development' || lower === 'testing')
-        return 'local';
-    return 'unknown';
-}
-
 export function isProduction(environment: string | undefined): boolean {
     return normalizeEnvironment(environment) === 'production';
 }
+
+/**
+ * Whether runs on this target need the production guard: it is production, or
+ * it is a remote server whose environment nobody could name.
+ */
+export function isGuarded(target: Target, environment: string | undefined): boolean {
+    if (isProduction(environment) || isProduction(target.environment)) return true;
+    return (
+        target.kind === 'ssh' &&
+        normalizeEnvironment(environment) === 'unknown' &&
+        normalizeEnvironment(target.environment) === 'unknown'
+    );
+}
+
+/** Docker names; a leading dash would be read as a docker option. */
+export const RUNTIME_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
 
 export function isTarget(value: unknown): value is Target {
     if (typeof value !== 'object' || value === null) return false;
@@ -117,6 +126,10 @@ export function validateTarget(target: Target): string | undefined {
         return 'The project path must be absolute, for example /var/www.';
     if (target.kind === 'compose' && !target.service.trim()) return 'Choose a Compose service.';
     if (target.kind === 'docker' && !target.container.trim()) return 'Enter a container name.';
+    if (target.kind === 'compose' && !RUNTIME_NAME.test(target.service))
+        return 'Service names use letters, digits, dots, dashes and underscores.';
+    if (target.kind === 'docker' && !RUNTIME_NAME.test(target.container))
+        return 'Container names use letters, digits, dots, dashes and underscores.';
     if (target.kind === 'ssh') {
         if (!target.host.trim()) return 'Enter the SSH host.';
         if (!target.user.trim()) return 'Enter the SSH user.';
@@ -134,9 +147,11 @@ export function toLocalPath(
 ): string | undefined {
     if (target.kind === 'local') return runtimePath;
     const base = target.workingDir.replace(/\/+$/, '');
-    if (runtimePath === base) return workspacePath;
-    if (runtimePath.startsWith(base + '/')) {
-        return workspacePath + runtimePath.slice(base.length);
+    // Resolve ".." first, so a reported path cannot climb out of the workspace.
+    const resolved = posix.normalize(runtimePath);
+    if (resolved === base) return workspacePath;
+    if (resolved.startsWith(base + '/')) {
+        return workspacePath + resolved.slice(base.length);
     }
     return undefined;
 }

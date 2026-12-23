@@ -16,13 +16,20 @@ export const settings = {
             sessionMode: c.get<'fresh' | 'keep'>('session.mode', 'fresh'),
             rollback: c.get<boolean>('database.rollback', false),
             fake: c.get<boolean>('fakeSideEffects', false),
-            timeoutMs: c.get<number>('timeoutMs', 30000),
+            timeoutMs: Math.max(0, c.get<number>('timeoutMs', 30000)),
             maxOutputBytes: c.get<number>('maxOutputBytes', 2097152),
-            confirmPolicy: c.get<ConfirmPolicy>('production.confirm', 'writes'),
+            confirmPolicy: c.get<ConfirmPolicy>('production.confirm', 'always'),
         };
     },
     scratchDir(): string {
-        return config().get<string>('scratchDir', '.tinker');
+        // A folder inside the workspace only: no absolute paths, "." or "..".
+        const value = config().get<string>('scratchDir', '.tinker').trim();
+        const parts = value.split(/[\\/]+/).filter(Boolean);
+        const inside =
+            parts.length > 0 &&
+            !/^([A-Za-z]:|[\\/])/.test(value) &&
+            parts.every((part) => part !== '.' && part !== '..');
+        return inside ? parts.join('/') : '.tinker';
     },
     executionMode(): ExecutionMode {
         return config().get<ExecutionMode>('executionMode', 'statements');
@@ -56,14 +63,5 @@ export const settings = {
     },
     persistResults(): boolean {
         return config().get<boolean>('history.persistResults', false);
-    },
-    async setSessionMode(mode: 'fresh' | 'keep'): Promise<void> {
-        await config().update('session.mode', mode, vscode.ConfigurationTarget.Workspace);
-    },
-    async setRollback(enabled: boolean): Promise<void> {
-        await config().update('database.rollback', enabled, vscode.ConfigurationTarget.Workspace);
-    },
-    async setFakeSideEffects(enabled: boolean): Promise<void> {
-        await config().update('fakeSideEffects', enabled, vscode.ConfigurationTarget.Workspace);
     },
 };

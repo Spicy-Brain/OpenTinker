@@ -32,7 +32,9 @@ export function statementSignatures(frames: RunFrame[], code: string): Record<st
     const seen = new Map<string, number>();
 
     for (const [stmt, parts] of [...outputs.entries()].sort((a, b) => a[0] - b[0])) {
-        const line = starts.get(stmt) ?? 1;
+        // Statements a stopped run never finished have no line to key them by.
+        const line = starts.get(stmt);
+        if (line === undefined) continue;
         const text = (lines[line - 1] ?? '').trim();
         const occurrence = (seen.get(text) ?? 0) + 1;
         seen.set(text, occurrence);

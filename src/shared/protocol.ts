@@ -1,9 +1,9 @@
 /**
- * Worker protocol, version 2. The PHP side lives in worker/src and must report
+ * Worker protocol, version 3. The PHP side lives in worker/src and must report
  * the same PROTOCOL_VERSION in its ready frame; test/protocol.test.ts checks
  * that the two stay in step.
  */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export type ExecutionMode = 'statements' | 'file';
 
@@ -26,6 +26,7 @@ export type SimpleRequestType = 'ping' | 'log' | 'scope' | 'reset' | 'modelHints
 export type WorkerRequest =
     | ExecRequest
     | { id: string; type: 'imports'; source: string; line: number }
+    | { id: string; type: 'changes'; before?: Record<string, string> }
     | { id: string; type: 'cancel' }
     | { id: string; type: SimpleRequestType }
     | { type: 'shutdown' };
@@ -49,6 +50,8 @@ export interface ReadyFrame {
     basePath: string;
     pid: number;
     capabilities?: Capabilities;
+    /** Random per worker process and repeated on its frames; older workers send none. */
+    nonce?: string;
 }
 
 export interface OutputFrame {
@@ -152,7 +155,23 @@ export interface SideEffect {
     html?: string;
 }
 
-export interface StatementFrame {
+/** Rows changed in one table. Only counted in rollback mode. */
+export interface TableChange {
+    table: string;
+    /** Set when the run changed more than one connection. */
+    connection?: string;
+    inserted?: number;
+    updated?: number;
+    deleted?: number;
+}
+
+export interface RowChanges {
+    changes?: TableChange[];
+    /** Write statements whose rows could not be counted (unprepared SQL, upserts). */
+    uncountedWrites?: number;
+}
+
+export interface StatementFrame extends RowChanges {
     type: 'statement';
     id: string;
     stmt: number;
@@ -169,7 +188,7 @@ export interface StatementFrame {
     sideEffects?: SideEffect[];
 }
 
-export interface ResultFrame {
+export interface ResultFrame extends RowChanges {
     type: 'result';
     id: string;
     ok: boolean;
@@ -183,6 +202,15 @@ export interface ResultFrame {
     faked?: boolean | null;
     ended?: 'exit' | 'dd' | null;
     sessionReset?: boolean;
+    /** What rollback mode could not undo or cover. */
+    notices?: string[];
+}
+
+/** Sent before a kept-session run when files the session already loaded have changed. */
+export interface StaleFrame {
+    type: 'stale';
+    id: string;
+    files: string[];
 }
 
 export interface TraceFrame {
@@ -225,6 +253,15 @@ export interface ImportsFrame {
     type: 'imports';
     id: string;
     statements: string[];
+}
+
+/** Files the worker loaded while booting that have changed since. */
+export interface ChangesFrame {
+    type: 'changes';
+    id: string;
+    files: string[];
+    /** Contents of recently written files, for the worker that replaces this one. */
+    hashes?: Record<string, string>;
 }
 
 export interface PongFrame extends Omit<ReadyFrame, 'type'> {
@@ -273,8 +310,10 @@ export type WorkerFrame =
     | StatementFrame
     | ResultFrame
     | ErrorFrame
+    | StaleFrame
     | ScopeFrame
     | ImportsFrame
+    | ChangesFrame
     | PongFrame
     | LogFrame
     | ResetFrame
@@ -291,6 +330,7 @@ export type RunFrame =
     | StatementFrame
     | ResultFrame
     | ErrorFrame
+    | StaleFrame
     | FatalFrame;
 
 const RUN_FRAME_TYPES = new Set([
@@ -301,6 +341,7 @@ const RUN_FRAME_TYPES = new Set([
     'statement',
     'result',
     'error',
+    'stale',
     'fatal',
 ]);
 
@@ -315,6 +356,7 @@ export const RESPONSE_TYPES = new Set([
     'log',
     'scope',
     'imports',
+    'changes',
     'reset',
     'modelHints',
     'unsupported',

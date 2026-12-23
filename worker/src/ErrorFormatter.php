@@ -21,6 +21,9 @@ final class ErrorFormatter
     ) {
     }
 
+    /** @var list<string>|null */
+    private ?array $vendorFolders = null;
+
     /** @return array<string, mixed> */
     public function describe(Throwable $throwable, int $statementLine): array
     {
@@ -60,7 +63,7 @@ final class ErrorFormatter
         }
 
         return [
-            'errorClass' => $throwable::class,
+            'errorClass' => ClassName::of($throwable),
             'message' => $this->cleanMessage($original, $throwable),
             'scratchLine' => $scratchLine ?? $statementLine,
             'file' => $this->isInternal($throwable->getFile()) ? null : $throwable->getFile(),
@@ -87,18 +90,43 @@ final class ErrorFormatter
             return null;
         }
 
-        $vendor = \str_starts_with($file, $this->basePath . '/vendor/');
+        $vendor = $this->isVendor($file);
 
         return ['file' => $file, 'line' => $line, 'call' => $call, 'kind' => $vendor ? 'vendor' : 'app'];
     }
 
+    private function isVendor(string $file): bool
+    {
+        // PHP reports resolved paths, so a vendor folder that is a link counts too.
+        $this->vendorFolders ??= \array_unique(\array_filter([
+            $this->basePath . '/vendor',
+            \realpath($this->basePath . '/vendor'),
+        ]));
+
+        foreach ($this->vendorFolders as $folder) {
+            if (\str_starts_with(self::slashes($file), self::slashes($folder) . '/')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private function isInternal(string $file): bool
     {
-        return $file === $this->workerFile
+        // Windows reports paths with backslashes.
+        $file = self::slashes($file);
+
+        return $file === self::slashes($this->workerFile)
             || \str_contains($file, '/vendor/psy/psysh/')
             || \str_contains($file, '/vendor/nikic/php-parser/')
             || \str_contains($file, '/opentinker/worker')
             || \str_contains($file, '/.opentinker/worker');
+    }
+
+    private static function slashes(string $path): string
+    {
+        return \str_replace('\\', '/', $path);
     }
 
     private function isInternalCall(string $call): bool

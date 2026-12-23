@@ -15,9 +15,23 @@ use Throwable;
  * children and never in this process; without it they run in-process.
  */
 
+$startedAt = \microtime(true);
+
 \ini_set('display_errors', 'stderr');
 
-$protocol = new Protocol;
+// Every run must see the code as it is on disk. An opcode cache that does not
+// check file times (common in production images) would serve old versions.
+@\ini_set('opcache.enable', '0');
+
+// First in line, before the app registers its own.
+FatalReport::register();
+
+// Only forked runs read standard input next to the worker.
+if (Forker::supported()) {
+    Protocol::moveInput($argv ?? []);
+}
+
+$protocol = new Protocol(Protocol::inputDescriptor($argv ?? []));
 
 $options = ['base-path' => null, 'bootstrap' => 'auto'];
 
@@ -86,7 +100,8 @@ try {
 
         $app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
     } elseif ($framework === 'custom') {
-        $custom = \str_starts_with($bootstrap, '/') ? $bootstrap : $basePath . '/' . $bootstrap;
+        // Absolute: /path, C:\path or C:/path, and \\server\share.
+        $custom = \preg_match('#^(?:[/\\\\]|[A-Za-z]:[/\\\\])#', $bootstrap) === 1 ? $bootstrap : $basePath . '/' . $bootstrap;
 
         if (! \is_file($custom)) {
             $fail("Custom bootstrap file not found: {$custom}");
@@ -174,10 +189,23 @@ if ($runtimeDir === null) {
     $fail('Could not create a private temporary directory in ' . \sys_get_temp_dir() . '.');
 }
 
+// A killed worker cannot remove its directory. Hold this one while the worker
+// lives, and clear out what earlier workers left behind more than a day ago.
+$runtimeHold = TempDir::hold($runtimeDir);
+TempDir::sweep(\dirname($runtimeDir), $runtimeDir);
+
+if (Forker::supported()) {
+    $protocol->lockWith($runtimeDir . '/frames.lock');
+}
+
 $workerPid = \getmypid();
-\register_shutdown_function(static function () use ($runtimeDir, $workerPid): void {
+\register_shutdown_function(static function () use ($runtimeDir, $workerPid, &$runtimeHold): void {
     // Forked children inherit this handler; only the worker itself cleans up.
     if (\getmypid() === $workerPid) {
+        if (\is_resource($runtimeHold)) {
+            \fclose($runtimeHold);
+        }
+
         TempDir::remove($runtimeDir);
     }
 });
@@ -255,6 +283,13 @@ $runner = new Runner(
 
 $environment = $app !== null ? $app->environment() : ((string) (\getenv('APP_ENV') ?: 'unknown'));
 
+$loadedFiles = new LoadedFiles($basePath, $startedAt, \array_values(\array_unique([
+    ...($app !== null ? [$app->environmentFilePath()] : []),
+    $basePath . '/.env',
+    $basePath . '/.env.local',
+    $basePath . '/.env.' . \preg_replace('/[^\w.-]/', '', $environment),
+])));
+
 $ready = [
     'type' => 'ready',
     'protocol' => Protocol::VERSION,
@@ -298,8 +333,16 @@ $closeConnections = static function () use ($app): void {
 };
 
 /** Runs one exec request; progress reports statements to a supervising parent. */
-$execute = static function (array $run, ?callable $progress = null) use ($runner, $protocol): void {
+$execute = static function (array $run, ?callable $progress = null) use ($runner, $protocol, $loadedFiles): void {
     $runner->onStatement($progress);
+    $kept = ! (bool) ($run['fresh'] ?? true);
+    $runStartedAt = \microtime(true);
+
+    // A fresh run starts from a process the extension checked beforehand; a
+    // kept session cannot be replaced without losing its variables, so say so.
+    if ($kept && ($changed = $loadedFiles->changed()) !== []) {
+        $protocol->send(['type' => 'stale', 'id' => (string) ($run['id'] ?? ''), 'files' => $changed]);
+    }
 
     try {
         $runner->run([
@@ -316,7 +359,7 @@ $execute = static function (array $run, ?callable $progress = null) use ($runner
             'type' => 'error',
             'id' => (string) ($run['id'] ?? ''),
             'ok' => false,
-            'errorClass' => $throwable::class,
+            'errorClass' => ClassName::of($throwable),
             'message' => $throwable->getMessage(),
             'scratchLine' => 1,
             'frames' => [],
@@ -324,12 +367,16 @@ $execute = static function (array $run, ?callable $progress = null) use ($runner
         ]);
         $protocol->send(['type' => 'result', 'id' => (string) ($run['id'] ?? ''), 'ok' => false, 'failed' => true, 'statements' => 0, 'ms' => 0, 'memory' => \memory_get_usage(true)]);
     }
+
+    if ($kept) {
+        $loadedFiles->extend($runStartedAt);
+    }
 };
 
 $forker = null;
 
 /** @param array<string, mixed> $request */
-$serviceRequest = static function (array $request, bool $busy) use (&$forker, $protocol, $shell, $scopeReader, $app, $basePath, $ready): void {
+$serviceRequest = static function (array $request, bool $busy) use (&$forker, $protocol, $shell, $scopeReader, $app, $basePath, $ready, $loadedFiles): void {
     $type = $request['type'] ?? null;
     $id = (string) ($request['id'] ?? '');
 
@@ -381,6 +428,13 @@ $serviceRequest = static function (array $request, bool $busy) use (&$forker, $p
         return;
     }
 
+    if ($type === 'changes') {
+        $files = $loadedFiles->changed(\is_array($request['before'] ?? null) ? $request['before'] : []);
+        $protocol->send(['type' => 'changes', 'id' => $id, 'files' => $files] + ($files === [] ? [] : ['hashes' => $loadedFiles->hashes()]));
+
+        return;
+    }
+
     if ($type === 'imports') {
         $protocol->send([
             'type' => 'imports',
@@ -416,8 +470,11 @@ $serviceRequest = static function (array $request, bool $busy) use (&$forker, $p
 };
 
 /** Runs in each forked child before any user code. */
-$prepareChild = static function () use ($app): void {
+$prepareChild = static function () use ($app, $protocol, $runtimeDir): void {
     \ini_set('display_errors', '0');
+
+    // A lock is shared across a fork; open this process's own.
+    $protocol->lockWith($runtimeDir . '/frames.lock');
 
     // Children inherit the parent's random state; without a new seed every
     // fresh run would repeat the same mt_rand()/rand()/shuffle() sequence.

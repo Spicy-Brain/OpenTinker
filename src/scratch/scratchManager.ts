@@ -14,9 +14,12 @@ export function gitignoreRules(dirName: string): string[] {
     return [`${dirName}/*`, `!${dirName}/snippets/`];
 }
 
-export class ScratchManager {
-    private gitignoreChecked = false;
+/** A rule without its spaces and leading slash: "/.tinker/*" does the same as ".tinker/*". */
+function normalizeRule(line: string): string {
+    return line.trim().replace(/^(!?)\//, '$1');
+}
 
+export class ScratchManager {
     constructor(
         private readonly workspaceFolder: vscode.WorkspaceFolder,
         private readonly dirName: string,
@@ -76,41 +79,42 @@ export class ScratchManager {
     }
 
     /**
-     * Offers once to keep scratch files out of git while letting shared
-     * snippets in. Never edits .gitignore without asking.
+     * What to ask before changing .gitignore, which should keep scratch files
+     * out of git while letting shared snippets in; undefined when there is
+     * nothing to change. OpenTinker never edits it without asking.
      */
-    async ensureGitignore(): Promise<void> {
-        if (this.gitignoreChecked) return;
-        this.gitignoreChecked = true;
+    async gitignoreQuestion(): Promise<string | undefined> {
+        const lines = (await this.gitignoreLines())?.map(normalizeRule);
+        if (!lines || gitignoreRules(this.dirName).every((rule) => lines.includes(rule)))
+            return undefined;
+        return this.ignoresAll(lines)
+            ? 'Let shared snippets be committed? Scratch files stay ignored.'
+            : 'Keep scratch files out of git? Shared snippets can still be committed.';
+    }
 
-        const gitignore = path.join(this.workspaceFolder.uri.fsPath, '.gitignore');
-        let content: string;
-        try {
-            content = await fs.readFile(gitignore, 'utf8');
-        } catch {
-            return;
-        }
-
-        const lines = content.split(/\r?\n/).map((line) => line.trim());
-        const rules = gitignoreRules(this.dirName);
-        const ignoresAll = lines.includes(`${this.dirName}/`) || lines.includes(this.dirName);
-        if (rules.every((rule) => lines.includes(rule))) return;
-
-        const answer = await vscode.window.showInformationMessage(
-            ignoresAll
-                ? `Let shared snippets in ${this.dirName}/snippets be committed? Scratch files stay ignored.`
-                : `Add ${this.dirName}/ to .gitignore? Scratch files stay private; shared snippets in ${this.dirName}/snippets can still be committed.`,
-            'Update .gitignore',
-            'Not now',
-        );
-        if (answer !== 'Update .gitignore') return;
-
-        const kept = content
-            .split(/\r?\n/)
-            .filter((line) => line.trim() !== `${this.dirName}/` && line.trim() !== this.dirName);
+    async updateGitignore(): Promise<void> {
+        const lines = await this.gitignoreLines();
+        if (!lines) return;
+        const kept = lines.filter((line) => !this.ignoresAll([normalizeRule(line)]));
         while (kept.length && kept[kept.length - 1] === '') kept.pop();
-        const missing = rules.filter((rule) => !kept.map((line) => line.trim()).includes(rule));
-        await fs.writeFile(gitignore, [...kept, ...missing].join('\n') + '\n', 'utf8');
+        const missing = gitignoreRules(this.dirName).filter(
+            (rule) => !kept.map(normalizeRule).includes(rule),
+        );
+        await fs.writeFile(this.gitignore, [...kept, ...missing].join('\n') + '\n', 'utf8');
+    }
+
+    private get gitignore(): string {
+        return path.join(this.workspaceFolder.uri.fsPath, '.gitignore');
+    }
+
+    private async gitignoreLines(): Promise<string[] | undefined> {
+        const content = await fs.readFile(this.gitignore, 'utf8').catch(() => undefined);
+        return content?.split(/\r?\n/);
+    }
+
+    /** Whether the whole folder is ignored, snippets included. */
+    private ignoresAll(lines: string[]): boolean {
+        return lines.includes(`${this.dirName}/`) || lines.includes(this.dirName);
     }
 
     async open(

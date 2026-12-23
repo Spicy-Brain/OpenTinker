@@ -4,10 +4,13 @@
 **
 !dist/extension.js
 !dist/worker.php
+!dist/mcp.js
 !dist/webview/results.js
 !dist/webview/results.css
 !media/icon.png
 !media/opentinker.svg
+!media/opentinker-light.svg
+!media/opentinker-dark.svg
 !media/walkthrough/**
 !README.md
 !CHANGELOG.md

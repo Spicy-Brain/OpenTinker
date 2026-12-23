@@ -5,7 +5,7 @@ A scratchpad for Laravel and PHP inside VS Code. Write code in a scratch file, p
 results panel with model cards, tables, dumps, SQL and errors. Code runs in your app's
 real runtime: Docker, local PHP or SSH.
 
-![A scratch file with results at the end of each line, and the results panel showing a model card, SQL and an N+1 warning](docs/images/hero.png)
+![Running code against a Laravel app, then trying an update and an email with rollback and fakes on](docs/images/demo.gif)
 
 > OpenTinker is in preview. Please [report anything that doesn't work](https://github.com/Spicy-Brain/OpenTinker/issues).
 
@@ -13,16 +13,22 @@ real runtime: Docker, local PHP or SSH.
 
 - **Fresh runs by default.** Every run starts from a freshly booted app, so re-running
   a file never trips over leftover state. Laravel boots once and each run forks from it,
-  so a run typically takes 10–40 ms. Switch to **keep session** for a REPL.
+  so a run typically takes 10–40 ms. When code it loaded at boot has changed, it boots
+  again first, so you never test an old version. Turn on **Keep variables** for a REPL.
 - **Results per line.** Values at the end of each line, and a card per statement with
   timing, SQL and whether the result changed since the last run.
 - **Eloquent model cards, tables, dumps and previews** of mailables, responses and HTML.
 - **SQL insight** with bindings, timings and N+1 warnings.
-- **Safe production runs.** Production targets turn red, and runs ask first when the code
-  looks like it writes data. Database changes can be rolled back after each run.
-- **Fake side effects.** Mail, notifications, jobs and Laravel HTTP client calls can be
-  faked, and each result card shows what it would have sent, with a preview of each
-  email.
+- **Safe production runs.** Production targets turn red, and every run asks first,
+  saying what the code looks like it will do and which calls it can't see into.
+- **Try it first.** With **Rollback** on, database changes are undone after the run and
+  the result says what they were, such as `orders: 1 updated, 8 deleted`. When it looks
+  right, **Run and keep changes** does it for real.
+- **Fake side effects.** What goes through Laravel's `Mail`, `Notification`, `Bus`,
+  `Queue` and `Http` facades can be faked, and each result card shows what it would have
+  sent, with a preview of each email.
+- **AI agents, with limits.** Let Claude Code, Copilot or Cursor run code in your local
+  app, with rollback and fakes always on.
 - **Your real runtime.** Docker Compose (Sail included), `docker exec`, local PHP (Herd,
   Valet, Homebrew) or SSH, detected automatically on the first run.
 - **Run code from anywhere:** a selection in any PHP file, a model ("Tinker this model"),
@@ -30,8 +36,8 @@ real runtime: Docker, local PHP or SSH.
 
 ## Requirements
 
-- VS Code 1.90 or later. OpenTinker is also on Open VSX for Cursor, Windsurf and
-  VSCodium.
+- VS Code 1.90 or later. An Open VSX listing for Cursor, Windsurf and
+  VSCodium is planned.
 - A PHP project with its Composer dependencies installed, using **PHP 8.1 or later**
   where the app runs. Laravel 10–13 and plain Composer projects are tested.
 - **PsySH** in the project. Laravel apps have it through `laravel/tinker`; otherwise run
@@ -48,11 +54,13 @@ native Windows PHP is experimental.
 
 ## Getting started
 
-1. Open your project and run **OpenTinker: Open Tinker Window** (the flask icon in the
+1. Open your project and run **OpenTinker: Open Tinker Window** (the beaker icon in the
    activity bar, or the command palette). It opens a scratch file on the left and
    results on the right.
 2. Write PHP and press **Cmd+Enter** (macOS) or **Ctrl+Enter**, or click **▶ Run** in
    the status bar, the editor toolbar or the results panel.
+
+![A scratch file with a value at the end of each line, and the results panel with a model card, a table and SQL](docs/images/results.png)
 
 The first run finds where your app runs by itself. It reads your Compose file
 (including Sail, and projects that mount sub-folders such as `./app`), checks which
@@ -63,20 +71,33 @@ than one real option. The chosen target shows in the status bar; click it to cha
 
 - **Fresh by default.** Nothing carries over between runs: variables, imports,
   functions or classes you declare, or changes to the service container.
-- **Keep session** (status bar, CodeLens or panel toggle) makes variables carry over
-  between runs, like `artisan tinker`. **Reset session** clears it instantly.
+- **Always your latest code.** Laravel loads some files while it boots: service
+  providers, models they use, routes, config and `.env`. When one of them has changed,
+  OpenTinker boots the app again before the run.
+- **Keep variables** carries variables over between runs, like `artisan tinker`. PHP
+  can't reload a class it has already loaded, so if you edit one, the result warns that
+  the run used older code and offers **Restart session**. **Clear variables** starts
+  afresh without booting the app again.
 - **Stop** ends a run right away, and the app stays booted for the next run.
-- **Roll back database changes** (toggle) runs code in a transaction and undoes it, so
-  you can try `update()` or `delete()` safely. Mail, queues, files and external calls
-  are not rolled back.
-- **Fake side effects** (toggle, Laravel only) captures mail instead of sending it, and
+- **Rollback** runs code in a transaction on every database connection it uses and
+  undoes it, so you can try `update()` or `delete()` safely. The result lists the rows
+  each table would have had inserted, updated and deleted. Rows changed by triggers and
+  cascading deletes happen inside the database and are not counted, and neither are
+  statements whose driver gives no reliable count; the result says how many of those
+  there were. It also says when something could not be undone: a schema change, a commit
+  inside the run, or a table engine without transactions. Mail, queues, files and
+  external calls are not rolled back, and after-commit callbacks do not fire.
+- **Fakes** (Laravel only) captures mail instead of sending it, and
   swaps in Laravel's fakes for notifications, queued and dispatched jobs, and requests
-  made with Laravel's `Http` client. Nothing is sent; each statement's card lists what
-  it would have sent. Events, files and cache stay real, and queued listeners are
-  captured as jobs. SDKs that make their own HTTP requests (payment providers, for
-  example) are not faked. Together with rollback, you can try a whole workflow without
+  made with Laravel's `Http` client. Each statement's card lists what it would have
+  sent. Only what goes through those Laravel facades is faked: events, files and cache
+  stay real, queued listeners are captured as jobs, and code that calls a service
+  another way (Guzzle or curl directly, or an SDK such as Stripe, Twilio or AWS) still
+  makes real requests. Together with rollback, you can try a whole workflow without
   touching anything outside the run. If a target can't fake them, OpenTinker won't run
-  with the toggle on.
+  with fakes on.
+- The switches are in the results panel, the status bar and the CodeLens on line 1. They
+  are remembered for you in this workspace and never written to your project's settings.
 - `dd()` shows its values and ends the run cleanly. So do `exit()` and `die`, including
   when they come from app code.
 
@@ -93,7 +114,7 @@ than one real option. The chosen target shows in the status bar; click it to cha
   marker when the result changed since the last run of the file.
 - **Eloquent models** render as cards: attributes with casts, hidden fields, loaded
   relations and unsaved changes. The raw dump is always one click away.
-- **Tables** for collections and lists of arrays, with filtering.
+- **Tables** for collections and lists of arrays, with filtering and sorting.
 - **Copy** any value as text, JSON, a PHP array, CSV or a Markdown table.
 - **SQL** per statement with bindings and timings. Repeated query shapes are flagged as
   a possible N+1.
@@ -111,7 +132,8 @@ Results open beside the scratch file by default. Set `opentinker.results.locatio
 
 ## Running code from anywhere
 
-- **Cmd/Ctrl+Shift+Enter** runs the selection, or the current line, in any PHP file.
+- **Cmd/Ctrl+Shift+Enter** runs the selection in any PHP file (and the current line in
+  a scratch file). **OpenTinker: Run Selection or Line** runs the current line anywhere.
   Earlier top-level `use` statements from that file are applied without running the
   rest of it.
 - **Tinker this model** (CodeLens on Eloquent models) opens a scratch file that loads
@@ -128,8 +150,8 @@ Results open beside the scratch file by default. Set `opentinker.results.locatio
 A target is a saved place to run code: a **Docker Compose** service, a **Docker
 container**, **local PHP**, or an **SSH** server. Each target has a name, the project
 path inside the runtime, an optional PHP binary and bootstrap, and a declared
-environment. Manage targets with **OpenTinker: Choose Target…**; the gear opens a
-single form with a **Test connection** button.
+environment. Manage targets with **OpenTinker: Choose Target…** or in the sidebar; the
+gear opens a single form with a **Test connection** button.
 
 ![The target form, with Docker Compose, Docker container, local PHP and SSH runtimes](docs/images/targets.png)
 
@@ -139,16 +161,27 @@ production scratch and a local scratch can be open side by side. The CodeLens on
 
 ### Production safety
 
-A target counts as production when the app reports `APP_ENV=production` or the target
-is declared as production. Then:
+A target counts as production when the app's `APP_ENV` looks like production
+(`production`, `prod-eu`, `prd`, `live`) or the target is declared as production. Then:
 
 - the status bar item turns red, and scratch files get a red **PRODUCTION** band on
   line 1;
-- runs ask first when the code looks like it changes data or has side effects (saves,
-  updates, deletes, jobs, mail, Artisan commands, cache and file writes). Set
-  `opentinker.production.confirm` to `always` or `never` to change this.
+- every run asks first, and the prompt says what the code looks like it will do (saves,
+  updates, deletes, raw SQL, jobs, mail, Artisan commands, cache and file writes, shell
+  commands). OpenTinker reads only the code you run, not what your application's methods
+  do, so it also names the calls it can't see into, such as
+  `app(BillingService::class)->chargeAll()`;
+- the prompt offers **Run with rollback**, which undoes that run's database changes.
+  Mail, jobs and calls to other services still happen unless fakes are on, and a
+  transaction on a busy production database can hold locks while the code runs.
 
-![A production scratch file with a red PRODUCTION band, and a dialog asking before a run that updates records](docs/images/production.png)
+Set `opentinker.production.confirm` in your user settings to `writes` to ask only when
+the code looks like it changes something or calls code OpenTinker can't see into, or to
+`never`. A project's own settings cannot change it.
+
+An SSH target whose environment is unknown is asked about in the same way.
+
+![A production scratch file with a red PRODUCTION band, and a dialog that names a call it can't see into and offers Run with rollback](docs/images/production.png)
 
 The check is a heuristic that errs towards asking, not a sandbox. Code you confirm runs
 with your app's full permissions.
@@ -169,6 +202,36 @@ The worker boots Laravel when `bootstrap/app.php` exists and otherwise loads Com
 autoloader. For other frameworks, set the target's (or `opentinker.bootstrap`)
 bootstrap to a PHP file that boots your app.
 
+## AI agents
+
+Coding agents often guess at your data and your code's behaviour. **OpenTinker: Connect
+an AI Agent…** gives them a tool to check instead: `run_php` runs code in your app and
+returns each statement's value, SQL, errors, and the rows and messages it would have
+changed or sent. `describe_app` lists your models, their columns and relations.
+
+Nothing is connected until you run that command. It copies a `claude mcp add` command for
+Claude Code, or JSON for the MCP settings of Copilot, Cursor and other agents. The agent
+uses the target you have selected in VS Code, and needs a Laravel app with a database.
+**Disconnect AI Agents** turns it off for the project.
+
+Agents get less than you do:
+
+- Rollback and fakes are always on, and every run is fresh.
+- They only run code on this computer (local PHP or Docker, never SSH), and only where
+  `APP_ENV` is `local`, `dev` or `testing`.
+- Code is refused when it directly runs shell commands, writes files or the cache, runs
+  Artisan, changes the schema, sends raw statements, uses curl or Guzzle, or picks what
+  to call while it runs.
+- When code returns a model or a list of models, attributes your app hides, such as
+  password hashes, are left out. A model inside another value can still show them, and so
+  can SQL. Whatever a run returns goes to the agent and the AI service behind it, so use
+  a database without real customer data.
+
+**These are guard rails against mistakes, not a sandbox.** OpenTinker checks the code the
+agent sends, not the code that calls. If one of your own methods writes a file or charges
+a card through Stripe's SDK, that is real. Keep your agent's confirmation prompt on, and
+use test credentials in your local app.
+
 ## Autocomplete in scratch files
 
 Scratch files are ordinary PHP files, so Intelephense and other PHP extensions complete
@@ -187,10 +250,12 @@ scratch folder.
 | Run Clipboard                        | Run the clipboard contents                            |
 | Stop Run                             | Stop the current run; the app stays booted            |
 | Choose Target… / … for This File     | Pick, detect, add or edit targets                     |
-| Toggle Fresh / Keep Session          | Switch how runs share state                           |
+| Run Options…                         | Set keep variables, rollback and fakes in one place   |
+| Toggle Fresh / Keep Session          | Keep variables between runs, or start clean           |
 | Toggle Database Rollback             | Roll back database changes after each run             |
 | Toggle Fake Side Effects             | Fake mail, notifications, jobs and HTTP calls         |
-| Reset Kept Session                   | Clear the kept session's variables                    |
+| Restart Session                      | Boot the app again and clear kept variables           |
+| Connect an AI Agent… / Disconnect    | Let a coding agent run code here, with limits         |
 | New Scratch File / Open Scratch File | Scratch files live in `.tinker/`                      |
 | Save Snippet / Run Snippet…          | Shareable snippets in `.tinker/snippets/`             |
 | Search Run History                   | Search earlier runs by code, file, target or env      |
@@ -206,7 +271,7 @@ scratch folder.
 | `opentinker.session.mode`           | `fresh`      | `fresh`: each run starts clean. `keep`: variables carry over |
 | `opentinker.database.rollback`      | `false`      | Roll back database changes after each run                    |
 | `opentinker.fakeSideEffects`        | `false`      | Fake mail, notifications, jobs and HTTP calls (Laravel)      |
-| `opentinker.production.confirm`     | `writes`     | When to confirm production runs: `writes`, `always`, `never` |
+| `opentinker.production.confirm`     | `always`     | When to confirm production runs: `writes`, `always`, `never` |
 | `opentinker.results.location`       | `beside`     | `beside` the scratch file or in the bottom `panel`           |
 | `opentinker.inlineResults`          | `true`       | Show results at the end of each line                         |
 | `opentinker.codeLens.runMethods`    | `true`       | Show Run method / Run function on callable methods           |
@@ -224,8 +289,8 @@ scratch folder.
 
 ### Keyboard shortcuts
 
-Cmd/Ctrl+Enter is bound only in scratch files, and Cmd/Ctrl+Shift+Enter in any PHP
-file. Other keymap extensions can take these keys (the IntelliJ IDEA keymap binds
+Cmd/Ctrl+Enter is bound only in scratch files, and Cmd/Ctrl+Shift+Enter in scratch
+files and wherever PHP is selected. Other keymap extensions can take these keys (the IntelliJ IDEA keymap binds
 Cmd/Ctrl+Enter to "insert line break"). **Check Setup** detects this and copies a
 keybinding for you to paste into `keybindings.json`:
 
@@ -238,14 +303,14 @@ keybinding for you to paste into `keybindings.json`:
 ```
 
 The Xdebug extension's "Run PHP File" button runs host PHP without your app. In scratch
-files, OpenTinker adds its own Run button to the editor toolbar and is also the first
-entry in the editor's run menu.
+files, use OpenTinker's own Run button in the editor toolbar.
 
 ## Privacy and security
 
 - OpenTinker runs arbitrary PHP in your application, with the same power as
   `php artisan tinker`. It only works in trusted workspaces and never runs code without
-  an explicit action.
+  an explicit action. An AI agent can only run code in a project after you connect it;
+  see [AI agents](#ai-agents).
 - It has no telemetry and makes no network requests of its own. It talks only to the
   runtime you choose: a local PHP process, `docker`, or `ssh`.
 - Targets and run history (code and run details) are kept in VS Code's workspace
@@ -260,7 +325,10 @@ Please report security issues privately; see [SECURITY.md](SECURITY.md).
 
 - One project per window: in a multi-root workspace OpenTinker uses the first folder
   that contains `artisan`, else `composer.json`.
-- Rollback covers the default database connection only.
+- Rollback covers Laravel's database connections. Code that opens its own (`new PDO`) is
+  not covered.
+- Files changed in `vendor/` by hand are not noticed until you restart the session.
+  Changes made by Composer are.
 - Without `pcntl`, fresh runs restart PHP each time and a stopped run restarts the
   worker.
 

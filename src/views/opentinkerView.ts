@@ -11,7 +11,12 @@ class TargetItem extends vscode.TreeItem {
     constructor(target: Target | undefined, environment: string, status: string) {
         super(target ? target.name : 'Choose a target', vscode.TreeItemCollapsibleState.None);
         this.description = target
-            ? [environment && environment !== 'unknown' ? environment : '', status]
+            ? [
+                  environment && environment !== 'unknown' && environment !== 'local'
+                      ? environment
+                      : '',
+                  status,
+              ]
                   .filter(Boolean)
                   .join(' · ')
             : 'where code runs';
@@ -46,7 +51,7 @@ class GroupItem extends vscode.TreeItem {
     }
 }
 
-class ScratchItem extends vscode.TreeItem {
+export class ScratchItem extends vscode.TreeItem {
     constructor(
         readonly uri: vscode.Uri,
         target: Target | undefined,
@@ -63,41 +68,42 @@ class ScratchItem extends vscode.TreeItem {
     }
 }
 
-class RecentItem extends vscode.TreeItem {
+export class RecentItem extends vscode.TreeItem {
     constructor(readonly record: RunRecord) {
         super(record.label, vscode.TreeItemCollapsibleState.None);
-        const time = new Date(record.at).toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit',
-        });
         const state = record.ended === 'stopped' ? 'stopped' : record.ok ? '' : 'failed';
         this.description = [
-            time,
-            record.environment !== 'unknown' ? record.environment : '',
-            `${Math.round(record.ms)} ms`,
             state,
+            when(record.at),
+            // Local is the norm; name the environment only when it is not that.
+            ['unknown', 'local'].includes(record.environment) ? '' : record.environment,
+            record.rolledBack ? 'rolled back' : '',
         ]
             .filter(Boolean)
             .join(' · ');
         this.tooltip = new vscode.MarkdownString()
-            .appendMarkdown(`${record.target}\n`)
+            .appendText(
+                `${record.target} · ${new Date(record.at).toLocaleString()} · ${Math.round(record.ms)} ms\n`,
+            )
             .appendCodeblock(record.code.slice(0, 400), 'php');
         this.contextValue = 'run';
-        this.iconPath = new vscode.ThemeIcon(
-            record.ok ? 'pass' : record.ended === 'stopped' ? 'debug-stop' : 'error',
-        );
+        this.iconPath = record.ok
+            ? new vscode.ThemeIcon('pass')
+            : record.ended === 'stopped'
+              ? new vscode.ThemeIcon('debug-stop')
+              : new vscode.ThemeIcon('error', new vscode.ThemeColor('errorForeground'));
         this.command = { command: 'opentinker.openRecent', title: 'Open Run', arguments: [record] };
     }
 }
 
-class SnippetItem extends vscode.TreeItem {
+export class SnippetItem extends vscode.TreeItem {
     constructor(readonly snippet: Snippet) {
         super(snippet.name, vscode.TreeItemCollapsibleState.None);
         this.description = snippet.parameters.length
             ? `${snippet.parameters.length} ${snippet.parameters.length === 1 ? 'input' : 'inputs'}`
             : snippet.description;
         this.tooltip = new vscode.MarkdownString()
-            .appendMarkdown(snippet.description ? `${snippet.description}\n` : '')
+            .appendText(snippet.description ? `${snippet.description}\n` : '')
             .appendCodeblock(snippet.code.slice(0, 400), 'php');
         this.iconPath = new vscode.ThemeIcon('symbol-snippet');
         this.contextValue = 'snippet';
@@ -107,6 +113,14 @@ class SnippetItem extends vscode.TreeItem {
             arguments: [snippet],
         };
     }
+}
+
+/** "14:22" today, "12 Dec, 14:22" before that. */
+function when(at: number): string {
+    const date = new Date(at);
+    const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (date.toDateString() === new Date().toDateString()) return time;
+    return `${date.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${time}`;
 }
 
 class ActionItem extends vscode.TreeItem {

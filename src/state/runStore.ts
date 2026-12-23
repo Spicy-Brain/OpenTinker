@@ -22,6 +22,8 @@ export interface RunRecord {
     rolledBack?: boolean | null;
     fake?: boolean;
     faked?: boolean | null;
+    /** Files that had changed since the app booted, so it was booted again for this run. */
+    reloaded?: string[];
     ended?: 'exit' | 'dd' | 'stopped' | null;
     /** Per-statement output fingerprints, used to mark what changed next run. */
     signatures?: Record<string, string>;

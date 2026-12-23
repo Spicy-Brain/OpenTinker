@@ -1,3 +1,5 @@
+import { icon, type IconName } from './icons';
+
 type Child = Node | string | number | null | undefined | false;
 
 export interface Props {
@@ -31,23 +33,46 @@ export function h<K extends keyof HTMLElementTagNameMap>(
 }
 
 export function button(
-    label: string,
+    label: Child | Child[],
     onClick: (event: Event) => void,
     options: { class?: string; title?: string } = {},
 ): HTMLButtonElement {
-    return h('button', {
-        class: options.class ?? 'link-button',
-        text: label,
-        title: options.title,
-        attrs: { type: 'button' },
-        on: {
-            click: (event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onClick(event);
+    return h(
+        'button',
+        {
+            class: options.class ?? 'link-button',
+            title: options.title,
+            attrs: { type: 'button' },
+            on: {
+                click: (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    onClick(event);
+                },
             },
         },
-    });
+        ...(Array.isArray(label) ? label : [label]),
+    );
+}
+
+/** A button that is only an icon; its name is read out and shown on hover. */
+export function iconButton(name: IconName, label: string, onClick: () => void): HTMLButtonElement {
+    const element = button(icon(name), onClick, { class: 'icon-button', title: label });
+    element.setAttribute('aria-label', label);
+    return element;
+}
+
+const MAC = /mac/i.test(navigator.platform);
+
+/** "⌘F" on a Mac, "Ctrl+F" elsewhere. Asked of the window, which may run elsewhere than the extension. */
+export function shortcut(key: string, shift = false): string {
+    if (MAC) return `${shift ? '⇧' : ''}⌘${key === 'Enter' ? '↵' : key}`;
+    return `Ctrl+${shift ? 'Shift+' : ''}${key}`;
+}
+
+/** Cmd on a Mac, Ctrl elsewhere. */
+export function commandKey(event: KeyboardEvent): boolean {
+    return MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
 }
 
 export function shortClass(name: string): string {

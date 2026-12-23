@@ -5,10 +5,14 @@ on:
         branches: [main]
     pull_request:
 
+permissions:
+    contents: read
+
 jobs:
     extension:
         name: Extension (typecheck, lint, unit tests)
         runs-on: ubuntu-latest
+        timeout-minutes: 15
         steps:
             - uses: actions/checkout@v4
             - uses: actions/setup-node@v4
@@ -21,10 +25,17 @@ jobs:
             - run: npm run format:check
             - run: npm run build
             - run: npm test
+            # Packaging is checked here too, so a file missing from the VSIX fails
+            # a pull request instead of the release.
+            - name: Package and check the VSIX
+              run: |
+                  npx vsce package --no-dependencies --out opentinker-ci.vsix
+                  node scripts/check-vsix.mjs opentinker-ci.vsix
 
     worker:
         name: Worker (syntax and pure transforms)
         runs-on: ubuntu-latest
+        timeout-minutes: 10
         steps:
             - uses: actions/checkout@v4
             - uses: actions/setup-node@v4
@@ -43,6 +54,7 @@ jobs:
     integration:
         name: Laravel ${{ matrix.laravel }} · PHP ${{ matrix.php }}${{ matrix.psysh && format(' · PsySH {0}', matrix.psysh) || '' }}
         runs-on: ubuntu-latest
+        timeout-minutes: 20
         strategy:
             fail-fast: false
             matrix:
@@ -83,6 +95,7 @@ jobs:
     plain-php:
         name: Plain PHP project (no Laravel)
         runs-on: ubuntu-latest
+        timeout-minutes: 15
         steps:
             - uses: actions/checkout@v4
             - uses: actions/setup-node@v4
@@ -97,9 +110,29 @@ jobs:
             - run: node scripts/build-worker.mjs
             - run: php test/integration/worker.php --base-path="$PWD/plain" --laravel=0
 
+    # The real transports against a disposable container: local PHP, docker exec,
+    # docker compose exec and SSH with strict host keys.
+    transports:
+        name: Transports (local, Docker, Compose, SSH)
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 24
+                  cache: npm
+            - uses: shivammathur/setup-php@v2
+              with:
+                  php-version: '8.3'
+                  extensions: pcntl, posix, mbstring
+            - run: npm ci
+            - run: node test/integration/transports/run.mjs
+
     e2e:
         name: VS Code end-to-end
         runs-on: ubuntu-latest
+        timeout-minutes: 25
         steps:
             - uses: actions/checkout@v4
             - uses: actions/setup-node@v4
@@ -118,4 +151,6 @@ jobs:
                   composer config --global policy.advisories.block false
                   composer create-project laravel/laravel app --no-interaction --prefer-dist --quiet
                   cd app && php artisan migrate --force --no-interaction
+            - name: AI agent server
+              run: node test/integration/agent.mjs "$PWD/app"
             - run: xvfb-run -a node test/e2e/run.mjs "$PWD/app" --reset

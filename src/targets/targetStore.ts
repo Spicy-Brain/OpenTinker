@@ -60,8 +60,12 @@ export class TargetStore {
         return id ? this.targets.find((target) => target.id === id) : undefined;
     }
 
+    /**
+     * The workspace's default target. With several saved and none chosen there
+     * is no default: guessing could pick production.
+     */
     active(): Target | undefined {
-        return this.get(this.activeId) ?? this.targets[0];
+        return this.get(this.activeId) ?? (this.targets.length === 1 ? this.targets[0] : undefined);
     }
 
     /** The target a file runs on: its own remembered target, else the active one. */
@@ -83,7 +87,7 @@ export class TargetStore {
 
     async remove(id: string): Promise<void> {
         this.targets = this.targets.filter((target) => target.id !== id);
-        if (this.activeId === id) this.activeId = this.targets[0]?.id;
+        if (this.activeId === id) this.activeId = undefined;
         for (const [uri, target] of Object.entries(this.fileTargets)) {
             if (target === id) delete this.fileTargets[uri];
         }
@@ -98,6 +102,14 @@ export class TargetStore {
     async setForFile(uri: string, id: string | undefined): Promise<void> {
         if (id) this.fileTargets[uri] = id;
         else delete this.fileTargets[uri];
+        await this.persist();
+    }
+
+    /** Forgets remembered targets for files that no longer exist or were renamed away. */
+    async forgetFiles(uris: string[]): Promise<void> {
+        const known = uris.filter((uri) => uri in this.fileTargets);
+        if (!known.length) return;
+        for (const uri of known) delete this.fileTargets[uri];
         await this.persist();
     }
 
